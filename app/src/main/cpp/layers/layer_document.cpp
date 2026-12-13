@@ -362,14 +362,17 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
         return false;
     }
 
+    // Fallback compositing allocates one set per layer per tile, and each set
+    // holds two storage images. 24 layers * 96 tiles * 2 = 4608, plus the
+    // stroke-commit sets recorded in the same submit.
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8192},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
     };
     VkDescriptorPoolCreateInfo poolInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 4096,
+        .maxSets = 8192,
         .poolSizeCount = 3,
         .pPoolSizes = poolSizes,
     };
@@ -712,7 +715,9 @@ void LayerDocument::enqueueReadback(ReadbackJob job) {
 
 int LayerDocument::submit(VulkanContext& vk, VkCommandBuffer cmd, int eglFenceFd, bool hasReadback, ReadbackJob job) {
     bool hasWait = vk.importEglFenceIntoSemaphore(eglFenceFd);
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    // ALL_COMMANDS matches the stroke compositor: the imported GLES fence must
+    // cover the canvas ownership acquire even when its source stage is TOP_OF_PIPE.
+    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submitInfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = hasWait ? 1u : 0u,
@@ -849,6 +854,19 @@ bool LayerDocument::recordComposite(
         foreign, local
     );
 
+    auto reuseSrc = [](VkImageLayout layout, VkAccessFlags& access, VkPipelineStageFlags& stage) {
+        if (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        } else if (layout == VK_IMAGE_LAYOUT_GENERAL) {
+            access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        } else {
+            access = 0;
+            stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        }
+    };
+
     auto* blobs = static_cast<GpuCompositeBlob*>(blobMapped_);
     uint32_t blobIndex = 0;
     for (TileCoord coord : todo) {
@@ -905,8 +923,11 @@ bool LayerDocument::recordComposite(
             if (views.empty()) {
                 views.push_back(scratch_.view);
             }
+            const bool stackComplete = blob.layerCount == static_cast<uint32_t>(selected.size());
             VkDescriptorSet set = allocateSet(bindlessLayout_);
-            if (set == VK_NULL_HANDLE) break;
+            if (set == VK_NULL_HANDLE || !stackComplete) {
+                continue;
+            }
             std::vector<VkDescriptorImageInfo> images(views.size());
             for (size_t i = 0; i < views.size(); ++i) {
                 images[i] = {sampler_, views[i], VK_IMAGE_LAYOUT_GENERAL};
@@ -939,13 +960,17 @@ bool LayerDocument::recordComposite(
                 .pImageInfo = &outInfo,
             };
             vkUpdateDescriptorSets(vk_->device, 3, writes, 0, nullptr);
-            const bool scratchBusy = scratch_.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
-                                      scratch_.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            transition(cmd, scratch_, VK_IMAGE_LAYOUT_GENERAL,
-                       scratchBusy ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0,
-                       VK_ACCESS_SHADER_WRITE_BIT,
-                       scratchBusy ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            if (scratch_.layout == VK_IMAGE_LAYOUT_GENERAL) {
+                memoryBarrier(cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            } else {
+                VkAccessFlags scratchSrc = 0;
+                VkPipelineStageFlags scratchStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                reuseSrc(scratch_.layout, scratchSrc, scratchStage);
+                transition(cmd, scratch_, VK_IMAGE_LAYOUT_GENERAL,
+                           scratchSrc, VK_ACCESS_SHADER_WRITE_BIT,
+                           scratchStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindlessPipe_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindlessPipeLayout_, 0, 1, &set, 0, nullptr);
             CompositePush push{blobIndex};
@@ -953,8 +978,15 @@ bool LayerDocument::recordComposite(
             vkCmdDispatch(cmd, 16, 16, 1);
             ++blobIndex;
         } else {
-            transition(cmd, scratch_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkAccessFlags scratchSrc = 0;
+            VkAccessFlags clipSrc = 0;
+            VkPipelineStageFlags scratchStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            VkPipelineStageFlags clipStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            reuseSrc(scratch_.layout, scratchSrc, scratchStage);
+            reuseSrc(clip_.layout, clipSrc, clipStage);
+            transition(cmd, scratch_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       scratchSrc, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       scratchStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkClearColorValue paper = {{kPaperR, kPaperG, kPaperB, kPaperA}};
             VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(cmd, scratch_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &paper, 1, &range);
@@ -962,8 +994,9 @@ bool LayerDocument::recordComposite(
             transition(cmd, scratch_, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            transition(cmd, clip_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            transition(cmd, clip_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       clipSrc, VK_ACCESS_TRANSFER_WRITE_BIT,
+                       clipStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkClearColorValue zero{};
             vkCmdClearColorImage(cmd, clip_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
             clip_.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -971,10 +1004,15 @@ bool LayerDocument::recordComposite(
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+            bool stackComplete = true;
+            uint32_t dispatched = 0;
             for (int index : selected) {
                 const SparseRasterLayer& layer = layers_[static_cast<size_t>(index)];
                 auto tileIt = layer.tiles.find(coord);
-                if (tileIt == layer.tiles.end()) continue;
+                if (tileIt == layer.tiles.end()) {
+                    stackComplete = false;
+                    break;
+                }
                 VkImageView maskView = tileIt->second.view;
                 uint32_t hasMask = 0;
                 if (layer.maskLayerId != kNoLayerId) {
@@ -988,7 +1026,10 @@ bool LayerDocument::recordComposite(
                     }
                 }
                 VkDescriptorSet set = allocateSet(fallbackLayout_);
-                if (set == VK_NULL_HANDLE) break;
+                if (set == VK_NULL_HANDLE) {
+                    stackComplete = false;
+                    break;
+                }
                 VkDescriptorImageInfo srcInfo = {sampler_, tileIt->second.view, VK_IMAGE_LAYOUT_GENERAL};
                 VkDescriptorImageInfo maskInfo = {sampler_, maskView, VK_IMAGE_LAYOUT_GENERAL};
                 VkDescriptorImageInfo accumInfo = {VK_NULL_HANDLE, scratch_.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1013,9 +1054,16 @@ bool LayerDocument::recordComposite(
                 };
                 vkCmdPushConstants(cmd, fallbackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
                 vkCmdDispatch(cmd, 16, 16, 1);
+                ++dispatched;
                 memoryBarrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
+            if (dispatched != static_cast<uint32_t>(selected.size())) {
+                stackComplete = false;
+            }
+            if (!stackComplete) {
+                continue;
             }
         }
 
@@ -1057,23 +1105,42 @@ bool LayerDocument::recordComposite(
 int LayerDocument::compositeVisible(
     VulkanContext& vk,
     SharedStrokeSurface& canvas,
+    int eglFenceFd,
     int32_t visMinTx,
     int32_t visMinTy,
     int32_t visMaxTx,
     int32_t visMaxTy
 ) {
-    if (!gpuReady_) return -1;
+    auto releaseFence = [&eglFenceFd]() {
+        if (eglFenceFd >= 0) {
+            close(eglFenceFd);
+            eglFenceFd = -1;
+        }
+    };
+    if (!gpuReady_) {
+        releaseFence();
+        return -1;
+    }
     beginGpu(vk);
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (vkBeginCommandBuffer(cmd_, &begin) != VK_SUCCESS) return -1;
+    if (vkBeginCommandBuffer(cmd_, &begin) != VK_SUCCESS) {
+        releaseFence();
+        return -1;
+    }
     const bool drew = recordComposite(cmd_, canvas, visMinTx, visMinTy, visMaxTx, visMaxTy);
-    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return -1;
-    if (!drew) return -1;
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+        releaseFence();
+        return -1;
+    }
+    if (!drew) {
+        releaseFence();
+        return -1;
+    }
     ReadbackJob unused;
-    return submit(vk, cmd_, -1, false, unused);
+    return submit(vk, cmd_, eglFenceFd, false, unused);
 }
 
 int LayerDocument::commitStroke(
@@ -1094,7 +1161,7 @@ int LayerDocument::commitStroke(
     if (!gpuReady_) return -1;
     SparseRasterLayer* layer = selectedLayer();
     if (layer == nullptr || stroke.vkImage == VK_NULL_HANDLE) {
-        return compositeVisible(vk, canvas, visMinTx, visMinTy, visMaxTx, visMaxTy);
+        return compositeVisible(vk, canvas, eglFenceFd, visMinTx, visMinTy, visMaxTx, visMaxTy);
     }
 
     beginGpu(vk);
@@ -1118,8 +1185,7 @@ int LayerDocument::commitStroke(
         }
     }
     if (planned.empty()) {
-        if (eglFenceFd >= 0) close(eglFenceFd);
-        return compositeVisible(vk, canvas, visMinTx, visMinTy, visMaxTx, visMaxTy);
+        return compositeVisible(vk, canvas, eglFenceFd, visMinTx, visMinTy, visMaxTx, visMaxTy);
     }
 
     const uint64_t serial = nextSerial_++;

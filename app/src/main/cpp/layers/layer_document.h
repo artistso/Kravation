@@ -49,9 +49,12 @@ public:
         int32_t visMaxTy
     );
 
+    // `eglFenceFd` is a native fence exported after GLES last sampled the canvas.
+    // Ownership transfers to Vulkan on submit. Pass -1 when no GLES read is in flight.
     int compositeVisible(
         VulkanContext& vk,
         SharedStrokeSurface& canvas,
+        int eglFenceFd,
         int32_t visMinTx,
         int32_t visMinTy,
         int32_t visMaxTx,

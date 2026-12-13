@@ -737,9 +737,11 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
         ctx->strokeOpen = false;
         ctx->currentStrokeStamps.clear();
     } else if (ctx->document.gpuReady()) {
+        int eglFenceFd = ctx->glesRenderer.exportCommitFenceFd();
         int compositeFd = ctx->document.compositeVisible(
             ctx->vulkan,
             ctx->committedCanvasSurface,
+            eglFenceFd,
             ctx->camera.visibleTiles.minTx,
             ctx->camera.visibleTiles.minTy,
             ctx->camera.visibleTiles.maxTx,
