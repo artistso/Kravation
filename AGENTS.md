@@ -21,4 +21,4 @@
 4. **APK Delivery via GitHub Releases**:
    - Verify `app/build/outputs/apk/debug/app-debug.apk` is generated.
    - Commit changes cleanly to Git and push the branch to GitHub.
-   - Publish or update a draft/prerelease GitHub Release via `gh release` attaching the phase APK (e.g., `Kravation-PhaseX-debug.apk`) so the user can tap-download and sideload it directly onto their tablet from Chrome, with rollback history per phase.
+   - Publish or update a draft/prerelease GitHub Release via `gh release` (or by pushing a `v0.X.0-phaseX` tag, which triggers `.github/workflows/android-phase-release.yml` on GitHub Actions to publish `Kravation-PhaseX-debug.apk` onto GitHub Releases) so the user can tap-download and sideload it directly onto their tablet from Chrome, with rollback history per phase.

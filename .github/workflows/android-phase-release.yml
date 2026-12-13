@@ -1,0 +1,81 @@
+name: Android Phase Build & Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build arm64-v8a Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Provision Android SDK 35, NDK 27.2.12479018, CMake 3.22.1 & glslangValidator
+        run: bash scripts/cloud-android-setup.sh
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build arm64-v8a debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kravation-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release APK on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" =~ phase([0-9]+) ]]; then
+            PHASE_NUM="${BASH_REMATCH[1]}"
+            APK_NAME="Kravation-Phase${PHASE_NUM}-debug.apk"
+            TITLE="Kravation Phase ${PHASE_NUM} (${TAG}) — Tablet Debug APK"
+          else
+            APK_NAME="Kravation-${TAG}-debug.apk"
+            TITLE="Kravation ${TAG} — Tablet Debug APK"
+          fi
+
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" --clobber
+          else
+            gh release create "$TAG" "$APK_NAME" \
+              --prerelease \
+              --title "$TITLE" \
+              --notes "$(cat <<EOF
+          ### ${TITLE} (\`arm64-v8a\`)
+
+          Tap **\`${APK_NAME}\`** under **Assets** below on your Android tablet (Android 10+ / API 29+, \`arm64-v8a\`, Vulkan 1.1+ & OpenGL ES 3.2) to download and sideload directly from Chrome.
+
+          #### Tablet Verification Checklist
+          1. **Vulkan 1.1 GPU Badge**: Confirm the top-right HUD pill displays your tablet's physical GPU and Vulkan version on launch.
+          2. **Sub-4ms Front-Buffered Stylus Ink**: Draw curves and single-tap dots with your active stylus (\`GLFrontBufferedRenderer\` + \`MotionEventPredictor\` + Centripetal Catmull-Rom spline + paper grain tooth).
+          3. **Zero-Copy EGL <-> Vulkan \`AHardwareBuffer\` Commit**: Lift the stylus (\`ACTION_UP\`) and layer overlapping strokes across swatches/sizes (\`Chalk\`, \`Cyan\`, \`Coral\`, \`Amber\`, \`Mint\`, \`S\`/\`M\`/\`L\`); verify smooth premultiplied \`RGBA16F\` alpha without dark halos.
+          4. **Palm Rejection & Clear**: Toggle **Stylus Only** mode to verify palm/finger touches are rejected, and tap **Clear** to reset the Vulkan canvas.
+          EOF
+          )"
+          fi

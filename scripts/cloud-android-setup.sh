@@ -25,10 +25,26 @@ if [ "${#APT_PACKAGES[@]}" -gt 0 ]; then
   sudo apt-get install -y -qq "${APT_PACKAGES[@]}"
 fi
 
-# 2. Locate or bootstrap Android SDK (prefer preinstalled /opt/android-sdk)
-if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+# 2. Locate or bootstrap Android SDK (supports Antigravity /opt/android-sdk & GitHub Actions $ANDROID_HOME)
+find_sdkmanager() {
+  local root="$1"
+  if [ -x "$root/cmdline-tools/latest/bin/sdkmanager" ]; then
+    echo "$root/cmdline-tools/latest/bin/sdkmanager"
+    return 0
+  fi
+  for candidate in "$root"/cmdline-tools/*/bin/sdkmanager; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+SDKMANAGER=""
+if [ -n "${ANDROID_HOME:-}" ] && SDKMANAGER="$(find_sdkmanager "$ANDROID_HOME")"; then
   export ANDROID_HOME
-elif [ -x "/opt/android-sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
+elif SDKMANAGER="$(find_sdkmanager "/opt/android-sdk")"; then
   export ANDROID_HOME="/opt/android-sdk"
 else
   export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
@@ -43,11 +59,11 @@ else
     rm -rf "$CMDLINE_TOOLS"
     mv "$TMP_DIR/extract/cmdline-tools" "$CMDLINE_TOOLS"
   fi
+  SDKMANAGER="$CMDLINE_TOOLS/bin/sdkmanager"
 fi
 
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
-SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
 # 3. Install missing Android SDK/NDK/CMake packages
 MISSING_SDK_PACKAGES=()
