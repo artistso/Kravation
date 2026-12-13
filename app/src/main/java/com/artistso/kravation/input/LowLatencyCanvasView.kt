@@ -1,0 +1,696 @@
+package com.artistso.kravation.input
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Rect
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Choreographer
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.SurfaceView
+import android.view.ViewConfiguration
+import androidx.graphics.lowlatency.BufferInfo
+import androidx.graphics.lowlatency.GLFrontBufferedRenderer
+import androidx.graphics.opengl.egl.EGLManager
+import androidx.input.motionprediction.MotionEventPredictor
+import com.artistso.kravation.bridge.NativeRendererBridge
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
+
+/**
+ * Pre-allocated zero-GC ring-buffer slot transporting batched stylus samples
+ * from the UI input thread to GLFrontBufferedRenderer's GL thread without heap allocation.
+ */
+class StrokeBatchSlot(maxPointsPerBatch: Int = 256) {
+    val packedFloats = FloatArray(maxPointsPerBatch * NativeRendererBridge.FLOATS_PER_POINT)
+
+    @Volatile
+    var pointCount: Int = 0
+
+    @Volatile
+    var isStrokeStart: Boolean = false
+
+    fun reset(strokeStart: Boolean) {
+        pointCount = 0
+        isStrokeStart = strokeStart
+    }
+
+    fun appendPoint(
+        x: Float,
+        y: Float,
+        pressure: Float,
+        tilt: Float,
+        orientation: Float,
+        isPredicted: Boolean
+    ) {
+        val maxPoints = packedFloats.size / NativeRendererBridge.FLOATS_PER_POINT
+        if (pointCount >= maxPoints) return
+        val base = pointCount * NativeRendererBridge.FLOATS_PER_POINT
+        packedFloats[base] = x
+        packedFloats[base + 1] = y
+        packedFloats[base + 2] = pressure
+        packedFloats[base + 3] = tilt
+        packedFloats[base + 4] = orientation
+        packedFloats[base + 5] = if (isPredicted) 1.0f else 0.0f
+        pointCount++
+    }
+}
+
+class LowLatencyCanvasView(
+    context: Context,
+    private val nativeBridge: NativeRendererBridge
+) : SurfaceView(context) {
+
+    companion object {
+        private const val RING_SLOT_COUNT = 64
+        private const val RING_MASK = RING_SLOT_COUNT - 1
+    }
+
+    private val predictor: MotionEventPredictor = MotionEventPredictor.newInstance(this)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val tmpPts = FloatArray(2)
+    private val canvasToScreenValues = FloatArray(9)
+    private val screenToCanvasValues = FloatArray(9)
+    private val tileRange = IntArray(4)
+
+    private val slotRing = Array(RING_SLOT_COUNT) { StrokeBatchSlot() }
+    private var nextSlotIndex = 0
+    private val emptyBatchList: List<StrokeBatchSlot> = emptyList()
+
+    @Volatile
+    var stylusOnlyMode: Boolean = false
+
+    private var stylusHovering = false
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var activeStrokeIsStylus: Boolean = false
+    private var isDrawingStroke: Boolean = false
+
+    private var fingerCandidate = false
+    private var pendingScreenX = 0f
+    private var pendingScreenY = 0f
+    private var pendingPressure = 0f
+    private var pendingTilt = 0f
+    private var pendingOrientation = 0f
+    private val fingerSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(12f)
+
+    private val isStylusActive: Boolean
+        get() = stylusHovering || (isDrawingStroke && activeStrokeIsStylus)
+
+    var onViewportChanged: ((zoom: Float, rotationDeg: Float, minTx: Int, minTy: Int, maxTx: Int, maxTy: Int) -> Unit)? = null
+    var onHistoryChanged: ((undoCount: Int, redoCount: Int) -> Unit)? = null
+
+    private var lastUndoCount = -1
+    private var lastRedoCount = -1
+    private var viewportRedrawPosted = false
+
+    private val historyHook = StrokeHistoryHook(
+        onUndo = { requestUndo() },
+        onRedo = { requestRedo() },
+    )
+
+    private val gestureController = ViewportGestureController(
+        onTransformChanged = { _, _ ->
+            syncViewportToNative()
+            requestViewportRedraw(immediate = false)
+        },
+        onUndoTriggered = { historyHook.undo() },
+        onRedoTriggered = { historyHook.redo() },
+        onFitToScreenTriggered = { performFitToScreen() },
+        tapSlopPx = 28f * resources.displayMetrics.density,
+    )
+
+    private val systemGestureExclusionRect = Rect()
+    private val exclusionRectList = listOf(systemGestureExclusionRect)
+
+    private val frontBufferCallback = object : GLFrontBufferedRenderer.Callback<StrokeBatchSlot> {
+        override fun onDrawFrontBufferedLayer(
+            eglManager: EGLManager,
+            width: Int,
+            height: Int,
+            bufferInfo: BufferInfo,
+            transform: FloatArray,
+            param: StrokeBatchSlot
+        ) {
+            if (param.isStrokeStart) {
+                nativeBridge.beginStrokeOnGlThread()
+            }
+            val count = param.pointCount.coerceAtMost(NativeRendererBridge.MAX_BATCH_POINTS)
+            if (count <= 0) return
+
+            val floatCount = count * NativeRendererBridge.FLOATS_PER_POINT
+            val directBuf = nativeBridge.glThreadPointBuffer
+            directBuf.clear()
+            directBuf.put(param.packedFloats, 0, floatCount)
+            directBuf.position(0)
+
+            nativeBridge.drawFrontBufferBatchOnGlThread(
+                logicalWidth = width,
+                logicalHeight = height,
+                targetFboId = bufferInfo.frameBufferId,
+                bufferWidth = bufferInfo.width,
+                bufferHeight = bufferInfo.height,
+                transform = transform,
+                pointCount = count
+            )
+        }
+
+        override fun onDrawMultiBufferedLayer(
+            eglManager: EGLManager,
+            width: Int,
+            height: Int,
+            bufferInfo: BufferInfo,
+            transform: FloatArray,
+            params: Collection<StrokeBatchSlot>
+        ) {
+            val hasActiveStrokeToCommit = params.isNotEmpty()
+            nativeBridge.commitStrokeAndDrawMultiBufferOnGlThread(
+                logicalWidth = width,
+                logicalHeight = height,
+                targetFboId = bufferInfo.frameBufferId,
+                bufferWidth = bufferInfo.width,
+                bufferHeight = bufferInfo.height,
+                transform = transform,
+                hasActiveStrokeToCommit = hasActiveStrokeToCommit
+            )
+            publishHistoryFromGlThread()
+        }
+    }
+
+    private var frontBufferedRenderer: GLFrontBufferedRenderer<StrokeBatchSlot>? =
+        GLFrontBufferedRenderer(this, frontBufferCallback)
+
+    init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
+        }
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                systemGestureExclusionRect.set(0, 0, w, h)
+                systemGestureExclusionRects = exclusionRectList
+            }
+            gestureController.setTargetSizes(w.toFloat(), h.toFloat(), w.toFloat(), h.toFloat())
+            gestureController.fitToScreen()
+        }
+    }
+
+    fun publishViewport() {
+        onViewportChanged?.invoke(
+            gestureController.zoomScale,
+            gestureController.rotationDegrees,
+            tileRange[0],
+            tileRange[1],
+            tileRange[2],
+            tileRange[3],
+        )
+    }
+
+    fun fitToScreen() {
+        performFitToScreen()
+    }
+
+    fun requestUndo() {
+        val renderer = frontBufferedRenderer ?: return
+        if (isDrawingStroke) {
+            cancelActiveStroke(renderer)
+        }
+        renderer.execute {
+            nativeBridge.undoOnGlThread()
+            publishHistoryFromGlThread()
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    fun requestRedo() {
+        val renderer = frontBufferedRenderer ?: return
+        if (isDrawingStroke) {
+            cancelActiveStroke(renderer)
+        }
+        renderer.execute {
+            nativeBridge.redoOnGlThread()
+            publishHistoryFromGlThread()
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    private fun performFitToScreen() {
+        gestureController.fitToScreen()
+    }
+
+    private fun syncViewportToNative() {
+        gestureController.canvasToScreenMatrix.getValues(canvasToScreenValues)
+        gestureController.screenToCanvasMatrix.getValues(screenToCanvasValues)
+        nativeBridge.setViewport(
+            canvasToScreen = canvasToScreenValues,
+            screenToCanvas = screenToCanvasValues,
+            viewWidth = width.toFloat().coerceAtLeast(1f),
+            viewHeight = height.toFloat().coerceAtLeast(1f),
+            canvasWidth = width.toFloat().coerceAtLeast(1f),
+            canvasHeight = height.toFloat().coerceAtLeast(1f),
+            tileOut = tileRange,
+        )
+        val zoom = gestureController.zoomScale
+        val rotation = gestureController.rotationDegrees
+        val minTx = tileRange[0]
+        val minTy = tileRange[1]
+        val maxTx = tileRange[2]
+        val maxTy = tileRange[3]
+        mainHandler.post {
+            onViewportChanged?.invoke(zoom, rotation, minTx, minTy, maxTx, maxTy)
+        }
+    }
+
+    private fun requestViewportRedraw(immediate: Boolean) {
+        val renderer = frontBufferedRenderer ?: return
+        if (immediate) {
+            renderer.renderMultiBufferedLayer(emptyBatchList)
+            return
+        }
+        if (viewportRedrawPosted) return
+        viewportRedrawPosted = true
+        Choreographer.getInstance().postFrameCallback {
+            viewportRedrawPosted = false
+            frontBufferedRenderer?.renderMultiBufferedLayer(emptyBatchList)
+        }
+    }
+
+    private fun publishHistoryFromGlThread() {
+        val packed = nativeBridge.packHistoryCounts()
+        val undoCount = packed and 0xFFFF
+        val redoCount = (packed ushr 16) and 0xFFFF
+        if (undoCount == lastUndoCount && redoCount == lastRedoCount) return
+        lastUndoCount = undoCount
+        lastRedoCount = redoCount
+        mainHandler.post {
+            onHistoryChanged?.invoke(undoCount, redoCount)
+        }
+    }
+
+    private fun acquireSlot(strokeStart: Boolean): StrokeBatchSlot {
+        val slot = slotRing[nextSlotIndex and RING_MASK]
+        nextSlotIndex++
+        slot.reset(strokeStart)
+        return slot
+    }
+
+    private fun isStylusTool(toolType: Int): Boolean {
+        return toolType == MotionEvent.TOOL_TYPE_STYLUS ||
+            toolType == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    private fun toCanvas(x: Float, y: Float): Pair<Float, Float> {
+        tmpPts[0] = x
+        tmpPts[1] = y
+        gestureController.screenToCanvasMatrix.mapPoints(tmpPts)
+        return tmpPts[0] to tmpPts[1]
+    }
+
+    private fun appendSample(
+        slot: StrokeBatchSlot,
+        x: Float,
+        y: Float,
+        pressure: Float,
+        tilt: Float,
+        orientation: Float,
+        predicted: Boolean,
+        stylus: Boolean,
+    ) {
+        val (cx, cy) = toCanvas(x, y)
+        slot.appendPoint(
+            x = cx,
+            y = cy,
+            pressure = normalizePressure(pressure, stylus),
+            tilt = tilt,
+            orientation = orientation,
+            isPredicted = predicted
+        )
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val renderer = frontBufferedRenderer ?: return false
+        val isHardwarePalmCanceled =
+            event.actionMasked == MotionEvent.ACTION_CANCEL ||
+                (event.flags and MotionEvent.FLAG_CANCELED) != 0
+
+        if (isHardwarePalmCanceled) {
+            fingerCandidate = false
+            stylusHovering = false
+            gestureController.onFingerTouchEvent(event)
+            if (isDrawingStroke) {
+                cancelActiveStroke(renderer)
+            }
+            return true
+        }
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    requestUnbufferedDispatch(event)
+                }
+                val toolType = event.getToolType(0)
+                if (isStylusTool(toolType)) {
+                    gestureController.cancelGesture()
+                    fingerCandidate = false
+                    stylusHovering = true
+                    beginStylusStroke(event, 0, renderer)
+                    return true
+                }
+                if (isStylusActive) {
+                    return true
+                }
+                gestureController.onFingerTouchEvent(event)
+                if (!stylusOnlyMode) {
+                    fingerCandidate = true
+                    pendingScreenX = event.x
+                    pendingScreenY = event.y
+                    pendingPressure = event.pressure
+                    pendingTilt = event.getAxisValue(MotionEvent.AXIS_TILT)
+                    pendingOrientation = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val actionIdx = event.actionIndex
+                val newToolType = event.getToolType(actionIdx)
+                if (isStylusTool(newToolType)) {
+                    gestureController.cancelGesture()
+                    fingerCandidate = false
+                    if (isDrawingStroke && !activeStrokeIsStylus) {
+                        cancelActiveStroke(renderer)
+                    }
+                    stylusHovering = true
+                    beginStylusStroke(event, actionIdx, renderer)
+                    return true
+                }
+                if (isStylusActive) {
+                    return true
+                }
+                if (fingerCandidate || (isDrawingStroke && !activeStrokeIsStylus)) {
+                    val wasDrawing = isDrawingStroke
+                    fingerCandidate = false
+                    if (wasDrawing) {
+                        cancelActiveStroke(renderer)
+                        gestureController.disarmTap()
+                    }
+                }
+                gestureController.onFingerTouchEvent(event)
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (isDrawingStroke) {
+                    val ptrIdx = event.findPointerIndex(activePointerId)
+                    if (ptrIdx < 0) return true
+                    predictor.record(event)
+                    val slot = acquireSlot(strokeStart = false)
+                    val histCount = event.historySize
+                    for (h in 0 until histCount) {
+                        appendSample(
+                            slot,
+                            event.getHistoricalX(ptrIdx, h),
+                            event.getHistoricalY(ptrIdx, h),
+                            event.getHistoricalPressure(ptrIdx, h),
+                            event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, ptrIdx, h),
+                            event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, ptrIdx, h),
+                            predicted = false,
+                            stylus = activeStrokeIsStylus,
+                        )
+                    }
+                    appendSample(
+                        slot,
+                        event.getX(ptrIdx),
+                        event.getY(ptrIdx),
+                        event.getPressure(ptrIdx),
+                        event.getAxisValue(MotionEvent.AXIS_TILT, ptrIdx),
+                        event.getAxisValue(MotionEvent.AXIS_ORIENTATION, ptrIdx),
+                        predicted = false,
+                        stylus = activeStrokeIsStylus,
+                    )
+                    val predictedEvent = predictor.predict()
+                    if (predictedEvent != null) {
+                        val predIdx = predictedEvent.findPointerIndex(activePointerId)
+                        if (predIdx >= 0) {
+                            appendSample(
+                                slot,
+                                predictedEvent.getX(predIdx),
+                                predictedEvent.getY(predIdx),
+                                predictedEvent.getPressure(predIdx),
+                                predictedEvent.getAxisValue(MotionEvent.AXIS_TILT, predIdx),
+                                predictedEvent.getAxisValue(MotionEvent.AXIS_ORIENTATION, predIdx),
+                                predicted = true,
+                                stylus = activeStrokeIsStylus,
+                            )
+                        }
+                        predictedEvent.recycle()
+                    }
+                    renderer.renderFrontBufferedLayer(slot)
+                    return true
+                }
+
+                if (isStylusActive) {
+                    return true
+                }
+                gestureController.onFingerTouchEvent(event)
+                if (fingerCandidate && event.pointerCount == 1) {
+                    val dx = event.x - pendingScreenX
+                    val dy = event.y - pendingScreenY
+                    if (hypot(dx, dy) >= fingerSlopPx) {
+                        beginFingerStrokeFromPending(event, renderer)
+                    }
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (isStylusActive && !isDrawingStroke) {
+                    return true
+                }
+                if (!isDrawingStroke) {
+                    gestureController.onFingerTouchEvent(event)
+                    return true
+                }
+                val liftedId = event.getPointerId(event.actionIndex)
+                if (liftedId == activePointerId) {
+                    finishActiveStroke(event, event.actionIndex, renderer)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                if (isStylusTool(event.getToolType(0))) {
+                    stylusHovering = false
+                }
+                if (isDrawingStroke) {
+                    val ptrIdx = event.findPointerIndex(activePointerId).coerceAtLeast(0)
+                    finishActiveStroke(event, ptrIdx, renderer)
+                    return true
+                }
+                if (!isStylusActive) {
+                    gestureController.onFingerTouchEvent(event)
+                }
+                if (fingerCandidate) {
+                    emitFingerTap(renderer)
+                }
+                fingerCandidate = false
+                return true
+            }
+        }
+        return true
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (!isStylusTool(event.getToolType(0))) {
+            return super.onHoverEvent(event)
+        }
+        val hovering = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT
+        if (hovering && !stylusHovering) {
+            gestureController.cancelGesture()
+            fingerCandidate = false
+        }
+        if (!isDrawingStroke) {
+            stylusHovering = hovering
+        } else if (!hovering) {
+            stylusHovering = false
+        }
+        return true
+    }
+
+    private fun beginStylusStroke(
+        event: MotionEvent,
+        index: Int,
+        renderer: GLFrontBufferedRenderer<StrokeBatchSlot>
+    ) {
+        activePointerId = event.getPointerId(index)
+        activeStrokeIsStylus = true
+        isDrawingStroke = true
+        fingerCandidate = false
+        predictor.record(event)
+        val slot = acquireSlot(strokeStart = true)
+        appendSample(
+            slot,
+            event.getX(index),
+            event.getY(index),
+            event.getPressure(index),
+            event.getAxisValue(MotionEvent.AXIS_TILT, index),
+            event.getAxisValue(MotionEvent.AXIS_ORIENTATION, index),
+            predicted = false,
+            stylus = true,
+        )
+        renderer.renderFrontBufferedLayer(slot)
+    }
+
+    private fun beginFingerStrokeFromPending(
+        event: MotionEvent,
+        renderer: GLFrontBufferedRenderer<StrokeBatchSlot>
+    ) {
+        val ptrIdx = 0
+        activePointerId = event.getPointerId(ptrIdx)
+        activeStrokeIsStylus = false
+        isDrawingStroke = true
+        fingerCandidate = false
+        predictor.record(event)
+        val slot = acquireSlot(strokeStart = true)
+        appendSample(
+            slot,
+            pendingScreenX,
+            pendingScreenY,
+            pendingPressure,
+            pendingTilt,
+            pendingOrientation,
+            predicted = false,
+            stylus = false,
+        )
+        val histCount = event.historySize
+        for (h in 0 until histCount) {
+            appendSample(
+                slot,
+                event.getHistoricalX(ptrIdx, h),
+                event.getHistoricalY(ptrIdx, h),
+                event.getHistoricalPressure(ptrIdx, h),
+                event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, ptrIdx, h),
+                event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, ptrIdx, h),
+                predicted = false,
+                stylus = false,
+            )
+        }
+        appendSample(
+            slot,
+            event.getX(ptrIdx),
+            event.getY(ptrIdx),
+            event.getPressure(ptrIdx),
+            event.getAxisValue(MotionEvent.AXIS_TILT, ptrIdx),
+            event.getAxisValue(MotionEvent.AXIS_ORIENTATION, ptrIdx),
+            predicted = false,
+            stylus = false,
+        )
+        renderer.renderFrontBufferedLayer(slot)
+    }
+
+    private fun emitFingerTap(renderer: GLFrontBufferedRenderer<StrokeBatchSlot>) {
+        fingerCandidate = false
+        activeStrokeIsStylus = false
+        isDrawingStroke = true
+        activePointerId = 0
+        val slot = acquireSlot(strokeStart = true)
+        appendSample(
+            slot,
+            pendingScreenX,
+            pendingScreenY,
+            pendingPressure,
+            pendingTilt,
+            pendingOrientation,
+            predicted = false,
+            stylus = false,
+        )
+        renderer.renderFrontBufferedLayer(slot)
+        renderer.commit()
+        isDrawingStroke = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+    }
+
+    private fun normalizePressure(rawPressure: Float, isStylus: Boolean): Float {
+        return if (isStylus) {
+            if (rawPressure > 0.001f) rawPressure.coerceIn(0.02f, 1.0f) else 0.55f
+        } else {
+            if (rawPressure in 0.05f..0.95f) rawPressure else 0.65f
+        }
+    }
+
+    private fun finishActiveStroke(
+        event: MotionEvent,
+        ptrIdx: Int,
+        renderer: GLFrontBufferedRenderer<StrokeBatchSlot>
+    ) {
+        val slot = acquireSlot(strokeStart = false)
+        val safeIdx = ptrIdx.coerceIn(0, event.pointerCount - 1)
+        appendSample(
+            slot,
+            event.getX(safeIdx),
+            event.getY(safeIdx),
+            event.getPressure(safeIdx),
+            event.getAxisValue(MotionEvent.AXIS_TILT, safeIdx),
+            event.getAxisValue(MotionEvent.AXIS_ORIENTATION, safeIdx),
+            predicted = false,
+            stylus = activeStrokeIsStylus,
+        )
+        renderer.renderFrontBufferedLayer(slot)
+        renderer.commit()
+
+        isDrawingStroke = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        activeStrokeIsStylus = false
+        if (event.actionMasked == MotionEvent.ACTION_UP &&
+            !isStylusTool(event.getToolType(0))
+        ) {
+            stylusHovering = false
+        }
+    }
+
+    private fun cancelActiveStroke(renderer: GLFrontBufferedRenderer<StrokeBatchSlot>) {
+        isDrawingStroke = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        activeStrokeIsStylus = false
+        fingerCandidate = false
+        renderer.cancel()
+        renderer.execute {
+            nativeBridge.cancelStrokeOnGlThread()
+        }
+    }
+
+    fun clearCanvas() {
+        val renderer = frontBufferedRenderer ?: return
+        isDrawingStroke = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        fingerCandidate = false
+        renderer.cancel()
+        renderer.execute {
+            nativeBridge.clearCanvasOnGlThread()
+            publishHistoryFromGlThread()
+        }
+        renderer.clear()
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    fun release() {
+        val renderer = frontBufferedRenderer ?: return
+        frontBufferedRenderer = null
+        val latch = CountDownLatch(1)
+        renderer.execute {
+            nativeBridge.releaseGlResourcesOnGlThread()
+        }
+        renderer.release(cancelPending = true) {
+            latch.countDown()
+        }
+        latch.await(300, TimeUnit.MILLISECONDS)
+    }
+}
