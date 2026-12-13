@@ -319,18 +319,26 @@ class LowLatencyCanvasView(
         nativeBridge.setErasing(erasing)
     }
 
-    fun retireDocument(thumbnailWebp: ByteArray?) {
-        val renderer = frontBufferedRenderer
-        if (renderer == null) {
-            nativeBridge.retireDocument(thumbnailWebp)
+    private var retiringDocument = false
+
+    fun retireDocument(thumbnailWebp: ByteArray?, onComplete: (Boolean) -> Unit) {
+        if (retiringDocument || isDrawingStroke || isLiquifyDragging) {
+            onComplete(false)
             return
         }
-        val latch = CountDownLatch(1)
-        renderer.execute {
-            nativeBridge.retireDocument(thumbnailWebp)
-            latch.countDown()
+        val renderer = frontBufferedRenderer
+        if (renderer == null) {
+            onComplete(nativeBridge.retireDocument(thumbnailWebp))
+            return
         }
-        latch.await(2, TimeUnit.SECONDS)
+        retiringDocument = true
+        renderer.execute {
+            val success = nativeBridge.retireDocument(thumbnailWebp)
+            mainHandler.post {
+                retiringDocument = false
+                onComplete(success)
+            }
+        }
     }
 
     fun requestUndo() {
@@ -655,6 +663,7 @@ class LowLatencyCanvasView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (retiringDocument) return true
         val renderer = frontBufferedRenderer ?: return false
         val isHardwarePalmCanceled =
             event.actionMasked == MotionEvent.ACTION_CANCEL ||

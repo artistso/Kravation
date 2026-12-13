@@ -58,6 +58,7 @@ struct TileSlot {
     bool present = false;
     bool dirty = false;
     bool hasBytes = false;
+    uint64_t revision = 0;
     std::vector<char> bytes;
 };
 
@@ -757,6 +758,7 @@ struct DocumentSerializer::State {
     struct Work {
         Kind kind = Kind::None;
         TileKey key{};
+        uint64_t revision = 0;
         std::vector<char> bytes;
         std::vector<uint8_t> thumb;
         std::string manifest;
@@ -772,6 +774,9 @@ struct DocumentSerializer::State {
     bool stop = false;
     bool busy = false;
     bool running = false;
+    bool hasFailed = false;
+    bool retryRequested = false;
+    Work failed;
     mutable std::mutex mu;
     std::condition_variable cv;
     std::condition_variable doneCv;
@@ -791,15 +796,11 @@ struct DocumentSerializer::State {
             Work work;
             work.key = it->first;
             work.kind = it->second.present ? Kind::Put : Kind::Del;
-            if (it->second.present) {
-                work.bytes = it->second.bytes;
-                it->second.bytes.clear();
-                it->second.hasBytes = false;
-            }
+            work.revision = it->second.revision;
+            if (it->second.present) work.bytes = it->second.bytes;
+            // Keep the newest bytes available for reads until the write has
+            // succeeded; a failed work item is retained separately for retry.
             it->second.dirty = false;
-            if (!it->second.present) {
-                tiles.erase(it);
-            }
             return work;
         }
         if (thumbDirty) {
@@ -821,22 +822,23 @@ struct DocumentSerializer::State {
         return {};
     }
 
-    void perform(const Work& work) {
+    bool perform(const Work& work) {
         std::error_code ec;
         if (work.kind == Kind::Put) {
             const fs::path path = root / "tiles" / tileFileName(work.key.layer, work.key.tx, work.key.ty);
-            if (!atomicWrite(path, work.bytes.data(), work.bytes.size())) {
-                SLOGE("tile write failed");
-            }
-        } else if (work.kind == Kind::Del) {
-            fs::remove(root / "tiles" / tileFileName(work.key.layer, work.key.tx, work.key.ty), ec);
-        } else if (work.kind == Kind::Thumb) {
-            if (!work.thumb.empty()) {
-                atomicWrite(root / "thumbnail.webp", work.thumb.data(), work.thumb.size());
-            }
-        } else if (work.kind == Kind::Manifest) {
-            atomicWrite(root / "manifest.json", work.manifest.data(), work.manifest.size());
+            return atomicWrite(path, work.bytes.data(), work.bytes.size());
         }
+        if (work.kind == Kind::Del) {
+            fs::remove(root / "tiles" / tileFileName(work.key.layer, work.key.tx, work.key.ty), ec);
+            return !ec;
+        }
+        if (work.kind == Kind::Thumb) {
+            return work.thumb.empty() || atomicWrite(root / "thumbnail.webp", work.thumb.data(), work.thumb.size());
+        }
+        if (work.kind == Kind::Manifest) {
+            return atomicWrite(root / "manifest.json", work.manifest.data(), work.manifest.size());
+        }
+        return true;
     }
 
     void threadMain() {
@@ -844,24 +846,31 @@ struct DocumentSerializer::State {
             Work work;
             {
                 std::unique_lock<std::mutex> lock(mu);
-                cv.wait(lock, [&] { return stop || hasDirtyLocked(); });
-                if (stop && !hasDirtyLocked()) {
-                    busy = false;
-                    doneCv.notify_all();
-                    return;
-                }
-                work = takeLocked();
+                cv.wait(lock, [&] { return stop || (hasFailed ? retryRequested : hasDirtyLocked()); });
+                if (stop) { busy = false; doneCv.notify_all(); return; }
+                if (hasFailed) {
+                    work = std::move(failed);
+                    hasFailed = false;
+                    retryRequested = false;
+                } else work = takeLocked();
                 busy = true;
             }
-            if (work.kind != Kind::None) {
-                perform(work);
-            }
+            const bool success = perform(work);
             {
                 std::lock_guard<std::mutex> lock(mu);
-                busy = false;
-                if (!hasDirtyLocked()) {
-                    doneCv.notify_all();
+                if (!success) {
+                    SLOGE("document journal write failed; pending work retained");
+                    failed = std::move(work);
+                    hasFailed = true;
+                } else if (work.kind == Kind::Put || work.kind == Kind::Del) {
+                    auto it = tiles.find(work.key);
+                    if (it != tiles.end() && it->second.revision == work.revision && !it->second.dirty) {
+                        if (work.kind == Kind::Del) tiles.erase(it);
+                        else { it->second.bytes.clear(); it->second.hasBytes = false; }
+                    }
                 }
+                busy = false;
+                doneCv.notify_all();
             }
         }
     }
@@ -870,14 +879,24 @@ struct DocumentSerializer::State {
         stop = false;
         accept = true;
         running = true;
+        hasFailed = false;
+        retryRequested = false;
+        failed = {};
         writer = std::thread([this] { threadMain(); });
     }
 
-    void flushLockedWait() {
+    // A later flush retries one retained failure once. Never spin on a full
+    // disk, and never report a drained queue as durable after an I/O error.
+    bool flushLockedWait() {
         std::unique_lock<std::mutex> lock(mu);
+        if (hasFailed) retryRequested = true;
         cv.notify_all();
-        doneCv.wait(lock, [&] { return !busy && !hasDirtyLocked(); });
+        doneCv.wait(lock, [&] {
+            return !busy && !retryRequested && (hasFailed || !hasDirtyLocked());
+        });
+        return !hasFailed;
     }
+
 };
 
 DocumentSerializer::DocumentSerializer() : state_(new State()) {}
@@ -921,6 +940,7 @@ void DocumentSerializer::close() {
 }
 
 bool DocumentSerializer::open(const std::string& directory) {
+    if (isOpen() && !flush()) return false;
     close();
     const fs::path root(directory);
     std::error_code ec;
@@ -986,6 +1006,7 @@ bool DocumentSerializer::open(const std::string& directory) {
 }
 
 bool DocumentSerializer::create(const std::string& directory, const DocumentManifest& manifest) {
+    if (isOpen() && !flush()) return false;
     close();
     const fs::path root(directory);
     std::error_code ec;
@@ -1064,6 +1085,7 @@ void DocumentSerializer::putTileLz4(uint32_t layerId, int32_t tx, int32_t ty, st
     if (!state_->accept) return;
     TileSlot& slot = state_->tiles[TileKey{layerId, tx, ty}];
     slot.present = true;
+    ++slot.revision;
     slot.dirty = true;
     slot.hasBytes = true;
     slot.bytes = std::move(lz4);
@@ -1080,6 +1102,7 @@ void DocumentSerializer::removeTile(uint32_t layerId, int32_t tx, int32_t ty) {
         return;
     }
     it->second.present = false;
+    ++it->second.revision;
     it->second.dirty = true;
     it->second.hasBytes = false;
     it->second.bytes.clear();
@@ -1094,6 +1117,7 @@ void DocumentSerializer::removeLayer(uint32_t layerId) {
     for (auto& entry : state_->tiles) {
         if (entry.first.layer == layerId && entry.second.present) {
             entry.second.present = false;
+            ++entry.second.revision;
             entry.second.dirty = true;
             entry.second.hasBytes = false;
             entry.second.bytes.clear();
@@ -1114,6 +1138,7 @@ void DocumentSerializer::clearTiles() {
     for (auto& entry : state_->tiles) {
         if (!entry.second.present) continue;
         entry.second.present = false;
+        ++entry.second.revision;
         entry.second.dirty = true;
         entry.second.hasBytes = false;
         entry.second.bytes.clear();
@@ -1150,13 +1175,13 @@ bool DocumentSerializer::readTileLz4(uint32_t layerId, int32_t tx, int32_t ty, s
     return readFile(path, out);
 }
 
-void DocumentSerializer::flush() {
-    if (!isOpen()) return;
-    state_->flushLockedWait();
+bool DocumentSerializer::flush() {
+    if (!isOpen()) return false;
+    return state_->flushLockedWait();
 }
 
 bool DocumentSerializer::exportZip(const std::string& zipPath) {
-    flush();
+    if (!flush()) return false;
     return exportDirectory(directory(), zipPath);
 }
 

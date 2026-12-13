@@ -67,8 +67,8 @@ public:
 
     bool readTileLz4(uint32_t layerId, int32_t tx, int32_t ty, std::vector<char>& out) const;
 
-    // Blocks until the writer has fsynced every queued tile, the manifest, and the thumbnail.
-    void flush();
+    // Wait for queued work. False means an I/O failure; later calls retry it.
+    bool flush();
 
     bool exportZip(const std::string& zipPath);
     static bool exportDirectory(const std::string& directory, const std::string& zipPath);

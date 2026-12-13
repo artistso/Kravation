@@ -1184,16 +1184,16 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeFlushPendingSaves(
         }
     }
     std::lock_guard<std::mutex> lock(ctx->mutex);
-    ctx->document.flushPendingSaves(webp.empty() ? nullptr : webp.data(), webp.size());
-    return JNI_TRUE;
+    if (ctx->strokeOpen) return JNI_FALSE;
+    return ctx->document.flushPendingSaves(webp.empty() ? nullptr : webp.data(), webp.size()) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeRetireDocument(
     JNIEnv* env, jobject /*thiz*/, jlong handle, jbyteArray thumbnail
 ) {
     auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
-    if (!ctx) return;
+    if (!ctx) return JNI_FALSE;
     std::vector<uint8_t> webp;
     if (thumbnail != nullptr) {
         const jsize n = env->GetArrayLength(thumbnail);
@@ -1203,7 +1203,8 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeRetireDocument(
         }
     }
     std::lock_guard<std::mutex> lock(ctx->mutex);
-    ctx->document.retireDocument(webp.empty() ? nullptr : webp.data(), webp.size());
+    if (ctx->strokeOpen) return JNI_FALSE;
+    return ctx->document.retireDocument(webp.empty() ? nullptr : webp.data(), webp.size()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
@@ -1227,6 +1228,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportArtdoc(
     if (!ctx || dest == nullptr) return JNI_FALSE;
     const std::string path = jstringToUtf(env, dest);
     std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen) return JNI_FALSE;
     return ctx->document.exportArtdoc(path) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1238,6 +1240,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportPng(
     if (!ctx || dest == nullptr) return JNI_FALSE;
     const std::string path = jstringToUtf(env, dest);
     std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen) return JNI_FALSE;
     return ctx->document.exportPng(path) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1323,7 +1326,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeRenderPreview(
     std::vector<uint8_t> rgba;
     {
         std::lock_guard<std::mutex> lock(ctx->mutex);
-        ctx->document.flushPendingSaves(nullptr, 0);
+        if (!ctx->document.flushPendingSaves(nullptr, 0)) return nullptr;
         rgba = ctx->document.renderPreviewRgba(edge);
     }
     if (rgba.size() != static_cast<size_t>(edge) * static_cast<size_t>(edge) * 4u) {

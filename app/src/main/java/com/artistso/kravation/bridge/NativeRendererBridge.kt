@@ -316,9 +316,9 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return h != 0L && nativeFlushPendingSaves(h, thumbnailWebp)
     }
 
-    fun retireDocument(thumbnailWebp: ByteArray?) {
+    fun retireDocument(thumbnailWebp: ByteArray?): Boolean {
         val h = nativeHandle
-        if (h != 0L) nativeRetireDocument(h, thumbnailWebp)
+        return h != 0L && nativeRetireDocument(h, thumbnailWebp)
     }
 
     fun manifestJson(): String {
@@ -591,7 +591,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeSetLayerBlendMode(handle: Long, layerId: Int, mode: Int)
     private external fun nativeBindProject(handle: Long, directory: String): Boolean
     private external fun nativeFlushPendingSaves(handle: Long, thumbnailWebp: ByteArray?): Boolean
-    private external fun nativeRetireDocument(handle: Long, thumbnailWebp: ByteArray?)
+    private external fun nativeRetireDocument(handle: Long, thumbnailWebp: ByteArray?): Boolean
     private external fun nativeManifestJson(handle: Long): String
     private external fun nativeExportArtdoc(handle: Long, destPath: String): Boolean
     private external fun nativeExportPng(handle: Long, destPath: String): Boolean

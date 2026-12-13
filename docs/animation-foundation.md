@@ -116,3 +116,19 @@ Older Kravation releases must not be used to edit or re-export animation
 projects: they do not understand their contents and some older exporters could
 silently omit them. Archive validation is not a guarantee against all malicious
 ZIPs or concurrent filesystem modification.
+
+## Save failure prerequisite for cel switching
+
+The painting journal formerly cleared work before checking I/O success and
+reported a successful flush even after write failures. A failed journal item is
+now retained in memory and retried by a later flush, before newer work; newer
+tile versions stay readable and win once the queue drains. Flush and active
+project export report failure, switching/rebinding is refused while a save
+fails, and leaving the studio retains the active document if retirement fails.
+Tests inject tile, deletion and manifest failures and exercise retry/reopen.
+
+This is not a transaction across all painting files. A force-close, process kill,
+crash or device failure can still lose edits that remain only in memory;
+filesystem power-loss durability and GPU restore errors are not yet proven.
+The cel-switching renderer integration, timeline and animation editing are
+**not implemented**, and failed-close handling is not a substitute for backup.

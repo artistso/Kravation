@@ -74,8 +74,8 @@ public:
     void restorePending(VulkanContext& vk);
     uint32_t boundCanvasWidth() const { return boundW_; }
     uint32_t boundCanvasHeight() const { return boundH_; }
-    void flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes);
-    void retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes);
+    bool flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes);
+    bool retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes);
     bool exportArtdoc(const std::string& zipPath);
     bool exportPng(const std::string& pngPath);
     std::string manifestJson() const;

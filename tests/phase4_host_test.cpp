@@ -212,6 +212,57 @@ void testJournalZipAndRecovery() {
     fs::remove(hostile, ec);
 }
 
+void testJournalFailureAndRetry() {
+    char path[] = "/tmp/kravation-writefail-XXXXXX";
+    expect(mkdtemp(path) != nullptr, "failure fixture directory exists");
+    const fs::path root(path);
+    DocumentManifest manifest;
+    manifest.width = 256; manifest.height = 256;
+    LayerRecord layer; layer.id = 1; layer.name = "Ink"; manifest.layers.push_back(layer);
+    DocumentSerializer store;
+    expect(store.create(root.string(), manifest), "failure fixture created");
+    // A directory at the atomic temp filename deterministically prevents writes.
+    const fs::path obstruction = root / "tiles/L1_0_0.lz4.tmp";
+    fs::create_directory(obstruction);
+    const auto first = UndoRedoManager::compressTileRaw(solidTile(1.f, 0.f, 0.f, 1.f).data());
+    const auto latest = UndoRedoManager::compressTileRaw(solidTile(0.f, 1.f, 0.f, 1.f).data());
+    store.putTileLz4(1, 0, 0, first);
+    expect(!store.flush(), "failed tile flush reports failure");
+    std::vector<char> read;
+    expect(store.readTileLz4(1, 0, 0, read) && read == first, "failed bytes remain readable in memory");
+    expect(!store.open((root / "another-project").string()) && store.isOpen(), "failed journal prevents project switch");
+    store.putTileLz4(1, 0, 0, latest);
+    expect(!store.exportZip((root.parent_path() / "must-not-export.artdoc").string()), "export refuses pending failed save");
+    expect(store.readTileLz4(1, 0, 0, read) && read == latest, "newer pending edit takes precedence over failed one");
+    fs::remove(obstruction);
+    expect(store.flush(), "flush retries retained failure after storage recovers");
+    expect(store.readTileLz4(1, 0, 0, read) && read == latest, "latest edit wins after retry");
+    const fs::path blockedManifest = root / "manifest.json.tmp";
+    fs::create_directory(blockedManifest);
+    auto metadata = store.manifest(); metadata.title = "Retried";
+    store.setManifestMeta(metadata);
+    expect(!store.flush(), "failed manifest write reports failure");
+    fs::remove(blockedManifest);
+    expect(store.flush(), "manifest retry succeeds");
+    store.close();
+    DocumentSerializer reopened;
+    expect(reopened.open(root.string()), "project reopens after retry");
+    expect(reopened.readTileLz4(1, 0, 0, read) && read == latest, "reopened tile contains newest bytes");
+    expect(reopened.manifest().title == "Retried", "retried manifest persisted");
+    // An obstructed deletion must not be silently acknowledged either.
+    const fs::path tileFile = root / "tiles/L1_0_0.lz4";
+    fs::remove(tileFile);
+    fs::create_directory(tileFile);
+    { std::ofstream f(tileFile / "obstruction"); f << "x"; }
+    reopened.removeTile(1, 0, 0);
+    expect(!reopened.flush(), "failed tile deletion reports failure");
+    fs::remove_all(tileFile);
+    expect(reopened.flush(), "failed tile deletion retries successfully");
+    expect(!reopened.readTileLz4(1, 0, 0, read), "deleted tile stays deleted after retry");
+    reopened.close();
+    std::error_code ec; fs::remove_all(root, ec);
+}
+
 void testAnimationArchive() {
     char dir[] = "/tmp/kravation-archive-XXXXXX";
     expect(mkdtemp(dir) != nullptr, "archive fixture directory exists");
@@ -365,6 +416,7 @@ int main() {
     testHalfRoundTrip();
     testManifestRoundTrip();
     testJournalZipAndRecovery();
+    testJournalFailureAndRetry();
     testAnimationArchive();
     testPreviewAndImageImport();
     testMaskedSampleUsesMaskAlpha();

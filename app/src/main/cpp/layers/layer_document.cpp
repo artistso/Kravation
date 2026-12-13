@@ -1846,6 +1846,7 @@ void LayerDocument::uploadDecodedTiles(VulkanContext& vk, const std::vector<std:
 }
 
 bool LayerDocument::bindProject(const std::string& directory) {
+    if (store_.isOpen() && !flushPendingSaves(nullptr, 0)) return false;
     if (!store_.open(directory)) {
         return false;
     }
@@ -1907,18 +1908,16 @@ void LayerDocument::restorePending(VulkanContext& vk) {
     ++generation_;
 }
 
-void LayerDocument::flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes) {
+bool LayerDocument::flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes) {
     waitForWorkerIdle();
     if (thumbnail != nullptr && thumbnailBytes > 0) {
         store_.setThumbnail(thumbnail, thumbnailBytes);
     }
-    if (store_.isOpen()) {
-        store_.flush();
-    }
+    return store_.isOpen() && store_.flush();
 }
 
-void LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes) {
-    flushPendingSaves(thumbnail, thumbnailBytes);
+bool LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes) {
+    if (!flushPendingSaves(thumbnail, thumbnailBytes)) return false;
     if (gpuReady_ && vk_ != nullptr) {
         beginGpu(*vk_);
         for (SparseRasterLayer& layer : layers_) {
@@ -1940,6 +1939,7 @@ void LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailByt
     maxLayers_ = static_cast<uint32_t>(kMaxDocumentLayers);
     flattened_.clear();
     ++generation_;
+    return true;
 }
 
 bool LayerDocument::exportArtdoc(const std::string& zipPath) {
@@ -1951,7 +1951,7 @@ bool LayerDocument::exportArtdoc(const std::string& zipPath) {
 bool LayerDocument::exportPng(const std::string& pngPath) {
     if (!store_.isOpen()) return false;
     waitForWorkerIdle();
-    store_.flush();
+    if (!store_.flush()) return false;
     return store_.exportPng(pngPath);
 }
 

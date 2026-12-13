@@ -121,6 +121,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.artistso.kravation.bridge.LayerSnapshot
 import com.artistso.kravation.bridge.NativeRendererBridge
 import com.artistso.kravation.debug.DebugOverlay
+import com.artistso.kravation.debug.DiagnosticLogBuffer
+import com.artistso.kravation.debug.KravationDebugger
 import com.artistso.kravation.gallery.GalleryProject
 import com.artistso.kravation.input.LowLatencyCanvasView
 import com.artistso.kravation.ui.HiveCellShape
@@ -165,6 +167,7 @@ fun ArtStudioScreen(
     var undoCount by remember { mutableIntStateOf(0) }
     var redoCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var retiring by remember { mutableStateOf(false) }
     var viewportTick by remember { mutableIntStateOf(0) }
     val brushPrefs = remember(context) { context.getSharedPreferences("brush_slots", android.content.Context.MODE_PRIVATE) }
     var brushSlots by remember { mutableStateOf((0 until 4).map { BrushSlot.decode(brushPrefs.getString("slot_$it", null)) }) }
@@ -233,8 +236,9 @@ fun ArtStudioScreen(
         ui = ui.copy(effectActive = false, popover = null, filter = FilterDraft())
     }
 
-    BackHandler(enabled = ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded) {
+    BackHandler(enabled = retiring || ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded) {
         when {
+            retiring -> Unit
             ui.debugOpen -> ui = ui.copy(debugOpen = false)
             ui.effectActive -> closeEffectSession(commit = false)
             ui.popover != null -> ui = ui.copy(popover = null)
@@ -250,7 +254,11 @@ fun ArtStudioScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val webp = encodeThumbnail(nativeBridge)
-            nativeBridge.flushPendingSaves(webp)
+            if (!nativeBridge.flushPendingSaves(webp)) {
+                notice = "Save failed"
+                KravationDebugger.log(DiagnosticLogBuffer.Level.ERROR, "Storage", "Export blocked: pending document save failed")
+                return@launch
+            }
             val cache = File(context.cacheDir, "export.artdoc")
             val ok = withContext(Dispatchers.IO) {
                 val exported = nativeBridge.exportArtdoc(cache.absolutePath)
@@ -273,17 +281,28 @@ fun ArtStudioScreen(
     }
 
     fun leave() {
+        if (retiring) return
         if (ui.effectActive) closeEffectSession(commit = false)
         val webp = encodeThumbnail(nativeBridge)
-        canvasView?.retireDocument(webp) ?: nativeBridge.retireDocument(webp)
-        onClose()
+        retiring = true
+        val complete: (Boolean) -> Unit = { success ->
+            retiring = false
+            if (success) onClose() else {
+                notice = "Save failed"
+                KravationDebugger.log(DiagnosticLogBuffer.Level.ERROR, "Storage", "Project not closed: pending document save failed or stroke is active")
+            }
+        }
+        val view = canvasView
+        if (view != null) view.retireDocument(webp, complete) else complete(nativeBridge.retireDocument(webp))
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
                 val webp = encodeThumbnail(nativeBridge)
-                nativeBridge.flushPendingSaves(webp)
+                if (!nativeBridge.flushPendingSaves(webp)) {
+                    KravationDebugger.log(DiagnosticLogBuffer.Level.ERROR, "Storage", "Pause flush failed or a stroke was active")
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -752,6 +771,7 @@ fun ArtStudioScreen(
         if (ui.debugOpen) {
             DebugOverlay(nativeBridge = nativeBridge, onClose = { ui = ui.copy(debugOpen = false) }, modifier = Modifier.align(Alignment.BottomStart))
         }
+        if (retiring) Box(Modifier.fillMaxSize().pointerInteropFilter { true })
     }
 }
 
