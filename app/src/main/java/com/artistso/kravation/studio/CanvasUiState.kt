@@ -2,9 +2,17 @@ package com.artistso.kravation.studio
 
 import androidx.compose.ui.graphics.Color
 
-enum class StudioTool { Brush, Eraser }
+enum class StudioTool { Brush, Eraser, Lasso, RectSelect, Fill, Liquify }
 
-enum class StudioPopover { Actions, Brush, Layers, Color }
+enum class StudioPopover { Actions, Brush, Layers, Color, Select, Fill, Liquify, Filters, Guides }
+
+enum class SelectionOp { Replace, Add, Subtract }
+
+enum class LiquifyMode { Push, TwirlCW, TwirlCCW, Pinch, Expand, Reconstruct }
+
+enum class FilterKind { Hsb, Blur, Halftone, Chroma }
+
+enum class GuideKind { Off, OnePoint, TwoPoint, ThreePoint, Orthographic }
 
 data class BrushPresetSpec(
     val name: String,
@@ -36,6 +44,24 @@ data class CanvasUiState(
     val popover: StudioPopover? = null,
     val eyedropperArmed: Boolean = false,
     val debugOpen: Boolean = false,
+    val selectionOp: SelectionOp = SelectionOp.Replace,
+    val fillThreshold: Float = 0.08f,
+    val quickShape: Boolean = false,
+    val guide: GuideKind = GuideKind.Off,
+    val assisted: Boolean = false,
+    val liquifyMode: LiquifyMode = LiquifyMode.Push,
+    val liquifyRadius: Float = 96f,
+    val liquifyStrength: Float = 0.45f,
+    val filterKind: FilterKind = FilterKind.Hsb,
+    val hue: Float = 0f,
+    val saturation: Float = 0f,
+    val brightness: Float = 0f,
+    val curveShadows: Float = 0f,
+    val curveMids: Float = 0f,
+    val curveHighlights: Float = 0f,
+    val blurRadius: Float = 8f,
+    val halftoneCell: Float = 6f,
+    val chromaPx: Float = 3f,
 ) {
     fun withColor(next: Color): CanvasUiState {
         val recent = listOf(next) + recentColors.filter { it != next }

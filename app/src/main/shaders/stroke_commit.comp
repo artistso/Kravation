@@ -4,6 +4,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, rgba16f) uniform image2D uTile;
 layout(set = 0, binding = 1) uniform sampler2D uStroke;
+layout(set = 0, binding = 2) uniform sampler2D uSelection;
 
 layout(push_constant) uniform CommitPush {
     ivec2 tileOrigin;
@@ -11,6 +12,7 @@ layout(push_constant) uniform CommitPush {
     uint alphaLock;
     float opacity;
     uint eraser;
+    uint useSelection;
 } uPush;
 
 void main() {
@@ -26,6 +28,9 @@ void main() {
 
     vec4 existing = imageLoad(uTile, localPx);
     vec4 strokePremul = texelFetch(uStroke, canvasPx, 0) * clamp(uPush.opacity, 0.0, 1.0);
+    if (uPush.useSelection != 0u) {
+        strokePremul *= texelFetch(uSelection, localPx, 0).r;
+    }
     // Alpha Lock: paint only inside pixels that already have coverage.
     if (uPush.alphaLock != 0u) {
         strokePremul *= existing.a;
