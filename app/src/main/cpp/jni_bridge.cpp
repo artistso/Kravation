@@ -1528,8 +1528,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetGuideMode(
     const uint32_t w = ctx->canvasWidthPx();
     const uint32_t h = ctx->canvasHeightPx();
     const auto clamped = static_cast<GuideMode>(std::clamp(static_cast<int>(mode), 0, 3));
-    ctx->guide.configure(clamped, static_cast<float>(w), static_cast<float>(h));
-    LOGI("Perspective guide mode=%d (%ux%u)", static_cast<int>(clamped), w, h);
+    if (ctx->guide.configure(clamped, static_cast<float>(w), static_cast<float>(h))) {
+        LOGI("Perspective guide mode=%d (%ux%u)", static_cast<int>(clamped), w, h);
+    }
 }
 
 JNIEXPORT jboolean JNICALL

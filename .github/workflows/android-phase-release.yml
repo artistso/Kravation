@@ -13,6 +13,10 @@ on:
         description: "Optional new release tag for this exact commit"
         required: false
         type: string
+      release_notes:
+        description: "Changes included in the release"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -100,6 +104,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]{0,60}$ ]]; then
@@ -112,15 +117,14 @@ jobs:
           fi
           APK_NAME="Kravation-${RELEASE_TAG}-debug.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          {
+            printf '%s\n\n' "${RELEASE_NOTES:-Kravation Android development build.}"
+            cat <<'EOF'
+          Debug APK for Android 10+ and arm64-v8a tablets. This is a development build, not a production-signed release. A differently signed previous build cannot be updated in place. Export and back up your artwork before removing any existing installation; uninstalling can delete the app's local projects.
+          EOF
+          } > /tmp/kravation-release-notes.txt
           gh release create "$RELEASE_TAG" "$APK_NAME" \
             --target "$GITHUB_SHA" \
             --prerelease \
             --title "Kravation ${RELEASE_TAG} — Android debug build" \
-            --notes "$(cat <<'EOF'
-          Phase 5 tablet build with QuickShape, perspective guides, liquify and filters.
-
-          This release includes an internal, tested animation exposure model. It is not yet connected to an animation timeline, playback, or project storage.
-
-          Debug APK for Android 10+ and arm64-v8a tablets. This is a development build, not a production-signed release. A differently signed previous build cannot be updated in place. Export and back up your artwork before removing any existing installation; uninstalling can delete the app's local projects.
-          EOF
-          )"
+            --notes-file /tmp/kravation-release-notes.txt

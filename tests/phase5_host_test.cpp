@@ -115,6 +115,19 @@ void testPerspectiveGuide() {
     assert(guide.isAxisLocked());
     assert(std::abs(horiz.y - start.y) < 1e-3f);
     assert(horiz.x > 150.0f);
+
+    // Repeated UI updates must not clear an active direction lock or rebuild
+    // identical guide state. A real mode or canvas-size change must rebuild it.
+    assert(!guide.configure(GuideMode::OnePoint, 1000.0f, 1000.0f));
+    assert(guide.isAxisLocked());
+    RawStylusPoint afterUpdate = guide.constrainPoint({180.0f, 940.0f, 0.5f});
+    assert(std::abs(afterUpdate.y - start.y) < 1e-3f);
+    assert(guide.configure(GuideMode::OnePoint, 1200.0f, 1000.0f));
+    assert(!guide.isAxisLocked());
+    assert(std::abs(guide.vanishingPoints[0].x - 600.0f) < 1e-3f);
+    assert(!guide.configure(GuideMode::OnePoint, 1200.0f, 1000.0f));
+    assert(guide.configure(GuideMode::Off, 1200.0f, 1000.0f));
+    assert(!guide.enabled && guide.vanishingPoints.empty());
 }
 
 void testLiquifyMeshGrid() {

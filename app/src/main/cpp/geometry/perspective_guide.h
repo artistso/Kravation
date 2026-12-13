@@ -30,18 +30,29 @@ public:
 
 private:
     bool axisLocked_ = false;
+    bool configured_ = false;
+    float configuredWidth_ = 0.0f;
+    float configuredHeight_ = 0.0f;
     RawStylusPoint anchorPt_{};
     float lockedDirX_ = 1.0f;
     float lockedDirY_ = 0.0f;
 
 public:
-    void configure(GuideMode nextMode, float canvasW, float canvasH) {
+    // Reapplying unchanged UI state must not reset an in-progress stroke.
+    // Returns true only when the guide configuration actually changed.
+    bool configure(GuideMode nextMode, float canvasW, float canvasH) {
+        const float w = std::max(canvasW, 64.0f);
+        const float h = std::max(canvasH, 64.0f);
+        if (configured_ && mode == nextMode && configuredWidth_ == w && configuredHeight_ == h) {
+            return false;
+        }
+        configured_ = true;
+        configuredWidth_ = w;
+        configuredHeight_ = h;
         mode = nextMode;
         enabled = (nextMode != GuideMode::Off);
         axisLocked_ = false;
         vanishingPoints.clear();
-        const float w = std::max(canvasW, 64.0f);
-        const float h = std::max(canvasH, 64.0f);
         const float horizonY = h * 0.45f;
 
         switch (nextMode) {
@@ -62,6 +73,7 @@ public:
                 vanishingPoints.push_back({0.0f, 0.0f, true, 0.0f, 1.0f});
                 break;
         }
+        return true;
     }
 
     void onStrokeStart(const RawStylusPoint& startPt) {
