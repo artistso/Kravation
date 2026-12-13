@@ -7,6 +7,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,7 +41,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             var openProject by remember { mutableStateOf<GalleryProject?>(null) }
             var refreshKey by remember { mutableIntStateOf(0) }
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = darkColorScheme(
+                primary = Color(0xFFFF795F),
+                onPrimary = Color(0xFF251712),
+                background = Color(0xFF101318),
+                surface = Color(0xFF1A1F26),
+                onSurface = Color(0xFFF4F3F0),
+            )) {
                 val project = openProject
                 if (project == null) {
                     GalleryBrowserScreen(

@@ -10,11 +10,16 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -50,6 +55,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -64,11 +71,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-private val Ink = Color(0xFF101114)
-private val Glass = Color(0xEB1A1C22)
+private val Ink = Color(0xFF101318)
+private val Glass = Color(0xFF1A1F26)
 private val Line = Color(0x26FFFFFF)
-private val Accent = Color(0xFF4C9AFF)
-private val Muted = Color(0xFFB7C0CE)
+private val Accent = Color(0xFFFF795F)
+private val Muted = Color(0xFFA6AFBB)
+private val PaperText = Color(0xFFF4F3F0)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -113,26 +121,63 @@ fun GalleryBrowserScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Ink)) {
-        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 22.dp)) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Ink)) {
+        val compact = maxWidth < 520.dp
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = if (compact) 18.dp else 32.dp, vertical = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("Kravation", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+                Box(
+                    modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(Accent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("K", color = Color(0xFF221713), fontWeight = FontWeight.Black, fontSize = 23.sp)
+                }
+                Column(modifier = Modifier.padding(start = 10.dp)) {
+                    Text("KRAVATION", color = PaperText, fontSize = if (compact) 16.sp else 19.sp,
+                        fontWeight = FontWeight.Black, letterSpacing = 1.5.sp, lineHeight = 20.sp)
+                    Text("CREATIVE WORKSPACE", color = Muted, fontSize = 9.sp, letterSpacing = 1.1.sp, lineHeight = 12.sp)
+                }
                 Spacer(Modifier.weight(1f))
                 GalleryButton("Import") {
                     importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "image/png", "image/jpeg"))
                 }
-                Spacer(Modifier.size(10.dp))
-                GalleryButton("New Canvas", filled = true) { wizardOpen = true }
+                Spacer(Modifier.size(8.dp))
+                GalleryButton(if (compact) "+ New" else "+ New canvas", filled = true) { wizardOpen = true }
+            }
+            Box(Modifier.padding(top = 20.dp).fillMaxWidth().height(1.dp).background(Line))
+            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 16.dp)) {
+                Column {
+                    Text("YOUR WORKSPACE", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                    Text("Gallery", color = PaperText, fontSize = 27.sp, fontWeight = FontWeight.SemiBold, lineHeight = 34.sp)
+                }
+                Spacer(Modifier.weight(1f))
+                Text("${projects.size} ${if (projects.size == 1) "CANVAS" else "CANVASES"}", color = Muted,
+                    fontSize = 10.sp, letterSpacing = 1.sp, modifier = Modifier.padding(bottom = 5.dp))
             }
             if (notice != null) {
-                Text(notice ?: "", color = Accent, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                Text(notice ?: "", color = Accent, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
             }
-            Spacer(Modifier.height(18.dp))
             if (projects.isEmpty()) {
-                Text("No canvases yet", color = Muted, fontSize = 16.sp, modifier = Modifier.padding(top = 48.dp))
+                Box(
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(bottom = 24.dp)
+                        .clip(RoundedCornerShape(18.dp)).background(Glass)
+                        .border(1.dp, Line, RoundedCornerShape(18.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Canvas(Modifier.size(72.dp)) {
+                            val line = Color(0xFF66717D)
+                            drawRoundRect(line, topLeft = Offset(size.width * 0.18f, size.height * 0.13f),
+                                size = androidx.compose.ui.geometry.Size(size.width * 0.62f, size.height * 0.69f),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(8.dp.toPx()), style = Stroke(1.3.dp.toPx()))
+                            drawLine(Accent, Offset(size.width * 0.34f, size.height * 0.66f),
+                                Offset(size.width * 0.66f, size.height * 0.34f), 2.dp.toPx())
+                        }
+                        Text("No canvases yet", color = PaperText, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 240.dp),
+                    columns = GridCells.Adaptive(minSize = if (compact) 155.dp else 220.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -311,8 +356,9 @@ private fun NewCanvasWizard(
     val height = CanvasBudgetCalculator.toPixels(heightText.toDoubleOrNull() ?: 1.0, unit, dpi)
     val layers = CanvasBudgetCalculator.maxLayers(totalMemBytes, width, height).coerceAtMost(24)
 
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 8.dp)) {
-        Text("New Canvas", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+    Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 8.dp)) {
+        Text("CREATE", color = Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+        Text("New canvas", color = PaperText, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 14.dp)) {
             presets.forEach { preset ->
                 GalleryButton(preset.label, filled = preset.id == presetId) {
@@ -385,12 +431,13 @@ private fun NumberField(label: String, value: String, modifier: Modifier, onChan
 private fun GalleryButton(label: String, filled: Boolean = false, onClick: () -> Unit) {
     Text(
         text = label,
-        color = if (filled) Color.White else Muted,
+        color = if (filled) Color(0xFF251712) else PaperText,
         fontSize = 13.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(if (filled) Accent else Color(0x14FFFFFF))
+            .background(if (filled) Accent else Color(0x12FFFFFF))
+            .border(1.dp, if (filled) Accent else Line, RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
     )

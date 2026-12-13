@@ -27,8 +27,8 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val PanelAccent = Color(0xFF4C9AFF)
-private val PanelMuted = Color(0xFFC5CDD8)
+private val PanelAccent = Color(0xFFFF795F)
+private val PanelMuted = Color(0xFFA6AFBB)
 private val PanelLine = Color(0x26FFFFFF)
 
 @Composable
@@ -201,8 +201,8 @@ internal fun PerspectiveGuideOverlay(
     viewportTick: Int,
 ) {
     if (mode == DrawingGuideMode.Off || canvasWidth <= 0f || canvasHeight <= 0f) return
-    val guideColor = Color(0x664C9AFF)
-    val vpColor = Color(0xCC4C9AFF)
+    val guideColor = Color(0x66FF795F)
+    val vpColor = Color(0xCCFF795F)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         // Touch viewportTick so Compose redraws when camera moves.
@@ -280,7 +280,7 @@ private fun FxChip(
     ) {
         Text(
             text = label,
-            color = Color.White,
+            color = if (selected) Color(0xFF251712) else Color.White,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
