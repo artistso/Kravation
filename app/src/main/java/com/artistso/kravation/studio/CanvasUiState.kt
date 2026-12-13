@@ -93,7 +93,13 @@ data class CanvasUiState(
         sizePx = slot.size, opacity = slot.opacity, spacing = slot.spacing,
         hardness = slot.hardness, pressure = slot.pressure, shapeId = slot.shape,
         grainId = slot.grain, grainScale = slot.grainScale, grainBlend = slot.grainBlend,
-        followAngle = slot.followsAngle, presetName = "Custom", tool = StudioTool.Brush,
+        followAngle = slot.followsAngle, presetName = "Custom",
+    )
+
+    fun withPreset(preset: BrushPresetSpec): CanvasUiState = copy(
+        presetName = preset.name, spacing = preset.spacing, hardness = preset.hardness,
+        shapeId = preset.shapeId, grainId = preset.grainId, grainScale = preset.grainScale,
+        grainBlend = preset.grainBlend, followAngle = preset.followAngle,
     )
 
     fun withColor(next: Color): CanvasUiState {

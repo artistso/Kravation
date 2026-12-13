@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +22,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.artistso.kravation.ui.HiveCellShape
@@ -84,24 +88,13 @@ internal fun AdjustmentsPanel(
     onCancel: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-            EffectPanelTab.entries.take(3).forEach { tab ->
-                FxChip(
-                    label = tab.label,
-                    selected = draft.tab == tab,
-                    onClick = { onUpdate(draft.copy(tab = tab)) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-            EffectPanelTab.entries.drop(3).forEach { tab ->
-                FxChip(
-                    label = tab.label,
-                    selected = draft.tab == tab,
-                    onClick = { onUpdate(draft.copy(tab = tab)) },
-                    modifier = Modifier.weight(1f),
-                )
+        EffectPanelTab.entries.chunked(2).forEach { tabs ->
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                tabs.forEach { tab ->
+                    FxChip(label = tab.label, selected = draft.tab == tab,
+                        onClick = { onUpdate(draft.copy(tab = tab)) }, modifier = Modifier.weight(1f))
+                }
+                if (tabs.size == 1) androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
             }
         }
 
@@ -151,24 +144,12 @@ internal fun AdjustmentsPanel(
             }
 
             EffectPanelTab.Liquify -> {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    LiquifyToolMode.entries.take(3).forEach { mode ->
-                        FxChip(
-                            label = mode.label,
-                            selected = draft.liquifyMode == mode,
-                            onClick = { onUpdate(draft.copy(liquifyMode = mode)) },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    LiquifyToolMode.entries.drop(3).forEach { mode ->
-                        FxChip(
-                            label = mode.label,
-                            selected = draft.liquifyMode == mode,
-                            onClick = { onUpdate(draft.copy(liquifyMode = mode)) },
-                            modifier = Modifier.weight(1f),
-                        )
+                LiquifyToolMode.entries.chunked(2).forEach { modes ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                        modes.forEach { mode ->
+                            FxChip(label = mode.label, selected = draft.liquifyMode == mode,
+                                onClick = { onUpdate(draft.copy(liquifyMode = mode)) }, modifier = Modifier.weight(1f))
+                        }
                     }
                 }
                 FxSlider("Size", "${draft.liquifyRadiusPx.roundToInt()} px", draft.liquifyRadiusPx, 24f, 360f) {
@@ -283,6 +264,8 @@ private fun FxChip(
             .background(if (selected) PanelAccent else HiveRaised)
             .border(1.dp, if (selected) PanelAccent else PanelLine, HiveCellShape)
             .clickable(onClick = onClick)
+            .semantics { this.selected = selected }
+            .defaultMinSize(minHeight = 40.dp)
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Text(
@@ -316,6 +299,7 @@ private fun FxSlider(
             value = value.coerceIn(min, max),
             onValueChange = onChange,
             valueRange = min..max,
+            modifier = Modifier.semantics { contentDescription = label },
             colors = SliderDefaults.colors(
                 thumbColor = PanelAccent,
                 activeTrackColor = PanelAccent,
