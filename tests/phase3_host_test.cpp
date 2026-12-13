@@ -1,4 +1,5 @@
 #include "layers/slab_allocator.h"
+#include "layers/flipbook_preview.h"
 #include "layers/tile_types.h"
 #include "layers/undo_manager.h"
 
@@ -28,6 +29,13 @@ void expectNear(float actual, float expected, float eps, const char* message) {
 
 void writeAlpha(std::vector<uint8_t>& tile, size_t pixel, uint16_t half) {
     std::memcpy(tile.data() + pixel * 8u + 6u, &half, sizeof(half));
+}
+
+void testFlipbookIsolation() {
+    expect(flipbookLayerVisible(0, 2, true), "normal composition respects visible layers");
+    expect(!flipbookLayerVisible(0, 2, false), "normal composition respects hidden layers");
+    expect(flipbookLayerVisible(7, 7, false), "preview shows selected hidden frame");
+    expect(!flipbookLayerVisible(7, 8, true), "preview isolates other visible layers");
 }
 
 void testTileAabbAndFrustum() {
@@ -265,6 +273,7 @@ void testSparseClippingSkip() {
 } // namespace
 
 int main() {
+    testFlipbookIsolation();
     testTileAabbAndFrustum();
     testLz4RoundTripAndUndoBranch();
     testEmptyTilePruneAndSerial();

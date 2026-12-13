@@ -1079,6 +1079,35 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeAddLayer(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetFlipbookLayer(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jint layerId
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || layerId < 0) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
+        ctx->document.isEffectSessionActive()) return JNI_FALSE;
+    return ctx->document.setFlipbookLayer(static_cast<uint32_t>(layerId)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeAddFlipbookLayer(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return 0;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
+        ctx->document.isEffectSessionActive() || ctx->document.flipbookLayer() == 0) return 0;
+    const uint32_t id = ctx->document.addLayer();
+    if (id == 0) return 0;
+    // New flipbook layers are hidden in the ordinary painting composition.
+    ctx->document.setVisible(id, false);
+    ctx->document.setFlipbookLayer(id);
+    return static_cast<jint>(id);
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDeleteLayer(
     JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jint layerId
 ) {

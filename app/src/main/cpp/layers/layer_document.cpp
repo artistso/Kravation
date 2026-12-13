@@ -1,4 +1,5 @@
 #include "layers/layer_document.h"
+#include "layers/flipbook_preview.h"
 
 #include "core/vulkan_context.h"
 #include "interop/ahb_interop.h"
@@ -1047,11 +1048,11 @@ bool LayerDocument::recordComposite(
         infos.reserve(layers_.size());
         for (const SparseRasterLayer& layer : layers_) {
             StackLayerInfo info;
-            info.visible = layer.visible;
-            info.clippingMask = layer.clippingMask;
+            info.visible = flipbookLayerVisible(flipbookLayer_, layer.layerId, layer.visible);
+            info.clippingMask = flipbookLayer_ == 0 && layer.clippingMask;
             info.opacity = layer.opacity;
             info.hasTile = resolveLayerTile(layer, coord) != nullptr;
-            info.hasMask = layer.maskLayerId != kNoLayerId;
+            info.hasMask = flipbookLayer_ == 0 && layer.maskLayerId != kNoLayerId;
             if (info.hasMask) {
                 const SparseRasterLayer* mask = findLayer(layer.maskLayerId);
                 info.maskHasTile = mask != nullptr && mask->tiles.find(coord) != mask->tiles.end();
@@ -1078,7 +1079,7 @@ bool LayerDocument::recordComposite(
                 desc.textureIndex = static_cast<uint32_t>(views.size());
                 views.push_back(tilePtr->view);
                 desc.maskIndex = kNoLayerId;
-                if (layer.maskLayerId != kNoLayerId) {
+                if (flipbookLayer_ == 0 && layer.maskLayerId != kNoLayerId) {
                     const SparseRasterLayer* mask = findLayer(layer.maskLayerId);
                     if (mask != nullptr) {
                         auto maskIt = mask->tiles.find(coord);
@@ -1088,9 +1089,9 @@ bool LayerDocument::recordComposite(
                         }
                     }
                 }
-                desc.blendMode = static_cast<uint32_t>(layer.blendMode);
+                desc.blendMode = static_cast<uint32_t>(flipbookLayer_ == 0 ? layer.blendMode : BlendMode::Normal);
                 desc.opacity = layer.opacity;
-                desc.isClippingMask = layer.clippingMask ? 1u : 0u;
+                desc.isClippingMask = flipbookLayer_ == 0 && layer.clippingMask ? 1u : 0u;
                 blob.layers[blob.layerCount++] = desc;
             }
             if (views.empty()) {
@@ -1188,7 +1189,7 @@ bool LayerDocument::recordComposite(
                 }
                 VkImageView maskView = tilePtr->view;
                 uint32_t hasMask = 0;
-                if (layer.maskLayerId != kNoLayerId) {
+                if (flipbookLayer_ == 0 && layer.maskLayerId != kNoLayerId) {
                     const SparseRasterLayer* mask = findLayer(layer.maskLayerId);
                     if (mask != nullptr) {
                         auto maskIt = mask->tiles.find(coord);
@@ -1220,9 +1221,9 @@ bool LayerDocument::recordComposite(
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fallbackPipe_);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fallbackPipeLayout_, 0, 1, &set, 0, nullptr);
                 FallbackPush push{
-                    static_cast<uint32_t>(layer.blendMode),
+                    static_cast<uint32_t>(flipbookLayer_ == 0 ? layer.blendMode : BlendMode::Normal),
                     layer.opacity,
-                    layer.clippingMask ? 1u : 0u,
+                    flipbookLayer_ == 0 && layer.clippingMask ? 1u : 0u,
                     hasMask,
                 };
                 vkCmdPushConstants(cmd, fallbackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -1620,6 +1621,7 @@ uint32_t LayerDocument::addLayer() {
     layers_.insert(layers_.begin() + static_cast<std::ptrdiff_t>(insertAt), SparseRasterLayer(nextLayerId_++));
     layers_[insertAt].name = "Layer " + std::to_string(layers_[insertAt].layerId);
     selected_ = insertAt;
+    if (flipbookLayer_ != 0) flipbookLayer_ = layers_[selected_].layerId;
     invalidateFlattened();
     touchDocumentMeta();
     return layers_[selected_].layerId;
@@ -1634,6 +1636,11 @@ bool LayerDocument::deleteLayer(uint32_t id) {
     undo_.eraseLayer(id);
     layers_.erase(layers_.begin() + index);
     if (selected_ >= layers_.size()) selected_ = layers_.size() - 1;
+    if (flipbookLayer_ == id) flipbookLayer_ = layers_[selected_].layerId;
+    if (flipbookLayer_ != 0) {
+        const int previewIndex = layerStorageIndex(flipbookLayer_);
+        if (previewIndex >= 0) selected_ = static_cast<size_t>(previewIndex);
+    }
     if (store_.isOpen()) {
         store_.removeLayer(id);
     }
@@ -1646,6 +1653,24 @@ bool LayerDocument::selectLayer(uint32_t id) {
     const int index = layerStorageIndex(id);
     if (index < 0) return false;
     selected_ = static_cast<size_t>(index);
+    if (flipbookLayer_ != 0 && flipbookLayer_ != id) {
+        flipbookLayer_ = id;
+        invalidateFlattened();
+    }
+    ++generation_;
+    return true;
+}
+
+bool LayerDocument::setFlipbookLayer(uint32_t id) {
+    if (id != 0 && layerStorageIndex(id) < 0) return false;
+    if (flipbookLayer_ == 0 && id != 0 && selected_ < layers_.size())
+        flipbookPreviousLayer_ = layers_[selected_].layerId;
+    if (id == 0 && flipbookLayer_ != 0) {
+        const int previous = layerStorageIndex(flipbookPreviousLayer_);
+        if (previous >= 0) selected_ = static_cast<size_t>(previous);
+        flipbookPreviousLayer_ = 0;
+    } else if (id != 0) selected_ = static_cast<size_t>(layerStorageIndex(id));
+    if (flipbookLayer_ != id) { flipbookLayer_ = id; invalidateFlattened(); }
     ++generation_;
     return true;
 }
@@ -1658,6 +1683,7 @@ bool LayerDocument::moveLayer(uint32_t id, int hudDelta) {
     if (neighbor < 0 || neighbor >= count) return false;
     std::swap(layers_[static_cast<size_t>(storage)], layers_[static_cast<size_t>(neighbor)]);
     selected_ = static_cast<size_t>(layerStorageIndex(id));
+    if (flipbookLayer_ != 0) flipbookLayer_ = id;
     invalidateFlattened();
     touchDocumentMeta();
     return true;
@@ -1855,6 +1881,8 @@ bool LayerDocument::bindProject(const std::string& directory) {
         store_.close();
         return false;
     }
+    flipbookLayer_ = 0;
+    flipbookPreviousLayer_ = 0;
     boundW_ = manifest.width;
     boundH_ = manifest.height;
     applyBackground(manifest.backgroundColor);
@@ -1931,6 +1959,8 @@ bool LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailByt
     layers_.emplace_back(nextLayerId_++);
     layers_.back().name = "Layer 1";
     selected_ = 0;
+    flipbookLayer_ = 0;
+    flipbookPreviousLayer_ = 0;
     boundW_ = 0;
     boundH_ = 0;
     canvasW_ = 0;
@@ -2020,6 +2050,7 @@ uint32_t LayerDocument::duplicateLayer(VulkanContext& vk, uint32_t id) {
     dest.clippingMask = clipping;
     dest.maskLayerId = mask;
     selected_ = insertAt;
+    if (flipbookLayer_ != 0) flipbookLayer_ = dest.layerId;
     std::vector<std::pair<uint32_t, TileCoord>> pending;
     for (const TileCoord& coord : coords) {
         std::vector<char> lz4;

@@ -263,6 +263,36 @@ void testJournalFailureAndRetry() {
     std::error_code ec; fs::remove_all(root, ec);
 }
 
+void testLayerFlipbookArchive() {
+    char path[] = "/tmp/kravation-flipbook-XXXXXX";
+    expect(mkdtemp(path) != nullptr, "flipbook archive fixture exists");
+    fs::path base(path), root = base / "source", restored = base / "restored", archive = base / "frames.artdoc";
+    DocumentManifest manifest;
+    manifest.width = 256; manifest.height = 256;
+    LayerRecord one; one.id = 1; one.name = "Layer 1";
+    LayerRecord two; two.id = 2; two.name = "Layer 2"; two.visible = false;
+    manifest.layers = {one, two};
+    DocumentSerializer store;
+    expect(store.create(root.string(), manifest), "layer flipbook project created");
+    const auto red = UndoRedoManager::compressTileRaw(solidTile(1.f, 0.f, 0.f, 1.f).data());
+    const auto green = UndoRedoManager::compressTileRaw(solidTile(0.f, 1.f, 0.f, 1.f).data());
+    store.putTileLz4(1, 0, 0, red); store.putTileLz4(2, 0, 0, green);
+    expect(store.flush(), "flipbook layers save");
+    expect(store.exportZip(archive.string()), "flipbook layer archive exports");
+    store.close();
+    expect(DocumentSerializer::importZip(archive.string(), restored.string()), "flipbook layer archive imports");
+    DocumentSerializer imported;
+    expect(imported.open(restored.string()), "flipbook layers reopen");
+    const auto loaded = imported.manifest();
+    expect(loaded.layers.size() == 2 && loaded.layers[0].visible && !loaded.layers[1].visible,
+        "flipbook layer order and painting visibility persist");
+    std::vector<char> tile;
+    expect(imported.readTileLz4(1, 0, 0, tile) && tile == red, "first frame artwork survives archive");
+    expect(imported.readTileLz4(2, 0, 0, tile) && tile == green, "second frame artwork survives archive");
+    imported.close();
+    std::error_code ec; fs::remove_all(base, ec);
+}
+
 void testAnimationArchive() {
     char dir[] = "/tmp/kravation-archive-XXXXXX";
     expect(mkdtemp(dir) != nullptr, "archive fixture directory exists");
@@ -418,6 +448,7 @@ int main() {
     testJournalZipAndRecovery();
     testJournalFailureAndRetry();
     testAnimationArchive();
+    testLayerFlipbookArchive();
     testPreviewAndImageImport();
     testMaskedSampleUsesMaskAlpha();
     if (gFailures != 0) {

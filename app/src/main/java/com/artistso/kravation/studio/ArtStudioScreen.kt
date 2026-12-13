@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.rememberScrollState
@@ -135,6 +136,8 @@ import com.artistso.kravation.ui.HivePanelBrush
 import com.artistso.kravation.ui.HiveRaised
 import com.artistso.kravation.ui.HiveSelected
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -168,6 +171,9 @@ fun ArtStudioScreen(
     var redoCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
     var retiring by remember { mutableStateOf(false) }
+    var flipbookOpen by remember { mutableStateOf(false) }
+    var flipbookPlaying by remember { mutableStateOf(false) }
+    val currentLayers by rememberUpdatedState(layers)
     var viewportTick by remember { mutableIntStateOf(0) }
     val brushPrefs = remember(context) { context.getSharedPreferences("brush_slots", android.content.Context.MODE_PRIVATE) }
     var brushSlots by remember { mutableStateOf((0 until 4).map { BrushSlot.decode(brushPrefs.getString("slot_$it", null)) }) }
@@ -236,7 +242,47 @@ fun ArtStudioScreen(
         ui = ui.copy(effectActive = false, popover = null, filter = FilterDraft())
     }
 
-    BackHandler(enabled = retiring || ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded) {
+    fun stopFlipbookPlayback() {
+        flipbookPlaying = false
+        canvasView?.setFlipbookPlaying(false)
+    }
+
+    fun openFlipbook() {
+        if (!flipbookSupportsCanvas(project.manifest.width, project.manifest.height)) {
+            notice = "Flipbook canvas limit: 96 tiles"
+            return
+        }
+        val frame = layers.firstOrNull { it.selected } ?: layers.lastOrNull()
+        val view = canvasView
+        if (frame == null || view == null) { notice = "Canvas not ready"; return }
+        notice = null
+        view.changeFlipbookLayer(frame.id) { ok ->
+            if (ok) {
+                flipbookOpen = true
+                ui = ui.copy(popover = null, eyedropperArmed = false)
+                quickChoice = null
+            } else notice = "Canvas busy"
+        }
+    }
+
+    fun closeFlipbook() {
+        stopFlipbookPlayback()
+        val view = canvasView ?: return
+        view.changeFlipbookLayer(0) { ok ->
+            if (ok) { flipbookOpen = false; notice = null }
+            else notice = "Canvas busy"
+        }
+    }
+
+    LaunchedEffect(flipbookPlaying, flipbookOpen) {
+        while (isActive && flipbookPlaying && flipbookOpen) {
+            delay(167) // Simple 6 fps preview, not a timed export.
+            val next = nextFlipbookFrame(currentLayers) ?: continue
+            canvasView?.changeFlipbookLayer(next) { }
+        }
+    }
+
+    BackHandler(enabled = retiring || ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded || flipbookOpen) {
         when {
             retiring -> Unit
             ui.debugOpen -> ui = ui.copy(debugOpen = false)
@@ -246,7 +292,9 @@ fun ArtStudioScreen(
                 val parent = quickBranch.parent()
                 if (parent == null) quickChoice = null else quickBranch = parent
             }
-            else -> hiveExpanded = false
+            hiveExpanded -> hiveExpanded = false
+            flipbookOpen -> closeFlipbook()
+            else -> Unit
         }
     }
 
@@ -282,6 +330,7 @@ fun ArtStudioScreen(
 
     fun leave() {
         if (retiring) return
+        stopFlipbookPlayback()
         if (ui.effectActive) closeEffectSession(commit = false)
         val webp = encodeThumbnail(nativeBridge)
         retiring = true
@@ -299,6 +348,7 @@ fun ArtStudioScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
+                stopFlipbookPlayback()
                 val webp = encodeThumbnail(nativeBridge)
                 if (!nativeBridge.flushPendingSaves(webp)) {
                     KravationDebugger.log(DiagnosticLogBuffer.Level.ERROR, "Storage", "Pause flush failed or a stroke was active")
@@ -440,6 +490,10 @@ fun ArtStudioScreen(
             if (quickChoice == choice) quickChoice = null
         }
         fun openQuick(choice: HiveChoice) {
+            if (flipbookPlaying) stopFlipbookPlayback()
+            if (flipbookOpen && (choice == HiveChoice.Effects || choice == HiveChoice.Layers)) {
+                notice = "Close flipbook for layers and effects"; return
+            }
             if (ui.effectActive) closeEffectSession(commit = false)
             ui = when (choice) {
                 HiveChoice.Brush -> ui.copy(tool = StudioTool.Brush, popover = null)
@@ -538,7 +592,10 @@ fun ArtStudioScreen(
                     )
                     HiveChoice.Color -> listOf(
                         HiveQuickAction("Recent", Icons.Outlined.Palette, swatch = ui.recentColors.getOrNull(1)) { ui.recentColors.getOrNull(1)?.let { ui = ui.withColor(it) } },
-                        HiveQuickAction("Pick", Icons.Outlined.Colorize) { ui = ui.copy(eyedropperArmed = true); quickChoice = null },
+                        HiveQuickAction("Pick", Icons.Outlined.Colorize) {
+                            if (flipbookOpen) notice = "Picker unavailable in flipbook"
+                            else { ui = ui.copy(eyedropperArmed = true); quickChoice = null }
+                        },
                         HiveQuickAction("Black", Icons.Outlined.Palette, swatch = Color.Black) { ui = ui.withColor(Color.Black) }, more, close,
                     )
                     HiveChoice.Layers -> listOf(
@@ -588,7 +645,9 @@ fun ArtStudioScreen(
                             quickChoice = null; ui = ui.copy(popover = StudioPopover.Guides)
                         },
                         HiveQuickAction("Debug", Icons.Outlined.BugReport) { quickChoice = null; ui = ui.copy(debugOpen = true) },
-                        HiveQuickAction("PNG", Icons.Outlined.AutoAwesome) { quickChoice = null; exportPng.launch("${project.manifest.title}.png") }, details, back,
+                        HiveQuickAction("Flipbook", Icons.Outlined.Layers, selected = flipbookOpen) {
+                            if (flipbookOpen) closeFlipbook() else openFlipbook()
+                        }, details, back,
                     )
                 }
                 HiveBranch.Presets -> CanvasUiState.presets.mapIndexed { index, preset ->
@@ -627,7 +686,8 @@ fun ArtStudioScreen(
                     StudioChip("Undo $undoCount", false) { canvasView?.requestUndo() }
                     StudioChip("Redo $redoCount", false) { canvasView?.requestRedo() }
                     StudioChip("Pick", ui.eyedropperArmed) {
-                        ui = ui.copy(eyedropperArmed = !ui.eyedropperArmed, popover = null)
+                        if (flipbookOpen) notice = "Picker unavailable in flipbook"
+                        else ui = ui.copy(eyedropperArmed = !ui.eyedropperArmed, popover = null)
                     }
                 }
                 PanelSection("WORKSPACE")
@@ -637,6 +697,7 @@ fun ArtStudioScreen(
                 }
                 if (detachedCells.isNotEmpty()) ActionRow("Reconnect all cells") { HiveChoice.entries.forEach { attach(it) } }
                 ActionRow("Gallery") { leave() }
+                if (!flipbookOpen) ActionRow("Layer flipbook") { openFlipbook() }
                 ActionRow("Drawing guides") { ui = ui.copy(popover = StudioPopover.Guides) }
                 ActionRow("Debugger") { ui = ui.copy(debugOpen = !ui.debugOpen, popover = null) }
                 ActionRow("Fit to Screen") { canvasView?.fitToScreen() }
@@ -646,8 +707,8 @@ fun ArtStudioScreen(
                     exportDoc.launch("${project.manifest.title}.artdoc")
                 }
                 ActionRow("Export PNG") {
-                    ui = ui.copy(popover = null)
-                    exportPng.launch("${project.manifest.title}.png")
+                    if (flipbookOpen) notice = "Close flipbook to export painting PNG"
+                    else { ui = ui.copy(popover = null); exportPng.launch("${project.manifest.title}.png") }
                 }
                 Text(
                     "${project.manifest.width}×${project.manifest.height}  ${project.manifest.dpi.toInt()} dpi\n${project.manifest.colorProfile.wire}  ${layers.size} layers",
@@ -767,6 +828,29 @@ fun ArtStudioScreen(
                 ColorEditor(color = ui.color, recent = ui.recentColors,
                     onPreview = { ui = ui.copy(color = it) }, onCommit = { ui = ui.withColor(it) })
             }
+        }
+        if (flipbookOpen) {
+            LayerFlipbook(
+                layers = layers, playing = flipbookPlaying, notice = notice,
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .padding(start = with(density) { left.toDp() }, end = with(density) { (screenW - right).toDp() },
+                        bottom = with(density) { (screenH - bottom).toDp() })
+                    .widthIn(max = 620.dp).fillMaxWidth(),
+                onSelect = { id ->
+                    stopFlipbookPlayback()
+                    canvasView?.changeFlipbookLayer(id) { ok -> if (!ok) notice = "Canvas busy" else notice = null }
+                },
+                onAdd = {
+                    stopFlipbookPlayback()
+                    canvasView?.addFlipbookLayer { id -> notice = if (id == 0) "Layer limit or canvas busy" else null }
+                },
+                onPlay = {
+                    if (flipbookPlaying) stopFlipbookPlayback()
+                    else if (canvasView?.setFlipbookPlaying(true) == true) { notice = null; flipbookPlaying = true }
+                    else notice = "Canvas busy"
+                },
+                onClose = { closeFlipbook() },
+            )
         }
         if (ui.debugOpen) {
             DebugOverlay(nativeBridge = nativeBridge, onClose = { ui = ui.copy(debugOpen = false) }, modifier = Modifier.align(Alignment.BottomStart))

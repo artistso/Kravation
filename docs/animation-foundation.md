@@ -21,8 +21,10 @@ A **standalone experimental** v1 cel index and immutable LZ4 tile store now
 exist in `animation/project_index.h` and `animation/cel_store.h`. They are host
 tested but not connected to the app or the in-memory Sequence. The app still does not create or edit animation projects; its archive path can
 round-trip experimental animation projects constructed externally.
-There is no animation UI, cel drawing, playback, onion skin, camera or audio.
-The animation undo history is not the existing painting undo history.
+There is a separate experimental **layer-backed flipbook**, described below.
+It is not integrated with the experimental cel store and is not the intended
+multi-track animation workspace. The in-memory animation undo history is not
+the existing painting undo history.
 
 ## Storage and export blockers
 
@@ -130,5 +132,32 @@ Tests inject tile, deletion and manifest failures and exercise retry/reopen.
 This is not a transaction across all painting files. A force-close, process kill,
 crash or device failure can still lose edits that remain only in memory;
 filesystem power-loss durability and GPU restore errors are not yet proven.
-The cel-switching renderer integration, timeline and animation editing are
-**not implemented**, and failed-close handling is not a substitute for backup.
+Independent-cel renderer integration and the planned multi-track animation
+workspace remain unimplemented; failed-close handling is not a substitute for backup.
+
+## Layer flipbook prototype
+
+Hive → Actions → More → Flipbook opens a temporary honeycomb strip of the
+current painting's layers, ordered bottom to top. Each layer is one frame. The
+selected layer is isolated for drawing without changing saved visibility, and
++ Frame adds an initially hidden layer above the current frame. Closing restores
+the former layer selection and ordinary painting composition. Layers and their
+artwork persist through normal painting save and `.artdoc` export/import; the
+flipbook view is reopened manually and has no separate project metadata.
+
+Play is an approximate fixed 6 fps preview, not timed playback or export. This
+is a limited prototype, **not** the separate cel store or a professional
+animation timeline: it has no holds, independent tracks, onion skin, audio,
+camera, animation/video export or per-frame PNG export. Existing layer caps
+apply (at most 24, often fewer based on the painting's budget). It is limited
+to canvases of at most 96 256×256 tiles because the current compositor updates
+only 96 tiles in a redraw; larger canvases are refused rather than showing a
+mixture of frames. Frame previews use normal blend mode without clipping or
+layer masks; layer opacity remains in effect. The picker, effects and layer
+panels are unavailable while open. Painting undo remains shared across layers.
+
+The mode has host tests for ordering, composition isolation and layer archive
+round-trips, plus an Android build, but Vulkan rendering, stylus input and
+playback have not been device-verified by the agent. The intended scalable
+cel-backed architecture remains the goal, not a promise that this prototype's
+layer representation will be its final format.

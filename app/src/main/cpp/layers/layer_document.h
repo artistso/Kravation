@@ -100,6 +100,9 @@ public:
     uint32_t addLayer();
     bool deleteLayer(uint32_t id);
     bool selectLayer(uint32_t id);
+    // A transient layer-backed flipbook preview, not animation cel storage.
+    bool setFlipbookLayer(uint32_t id);
+    uint32_t flipbookLayer() const { return flipbookLayer_; }
     bool moveLayer(uint32_t id, int hudDelta);
     bool setVisible(uint32_t id, bool visible);
     bool setAlphaLock(uint32_t id, bool locked);
@@ -254,6 +257,8 @@ private:
     bool workerBusy_ = false;
     std::vector<SparseRasterLayer> layers_;
     size_t selected_ = 0;
+    uint32_t flipbookLayer_ = 0;
+    uint32_t flipbookPreviousLayer_ = 0;
     uint32_t nextLayerId_ = 1;
     uint32_t generation_ = 1;
     uint32_t canvasW_ = 0;

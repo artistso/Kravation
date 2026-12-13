@@ -320,9 +320,46 @@ class LowLatencyCanvasView(
     }
 
     private var retiringDocument = false
+    private var changingFlipbook = false
+    private var flipbookPlaying = false
+
+    fun setFlipbookPlaying(playing: Boolean): Boolean {
+        if (playing && (isDrawingStroke || isLiquifyDragging || fingerCandidate || retiringDocument || changingFlipbook)) return false
+        flipbookPlaying = playing
+        return true
+    }
+
+    // Commands run on the renderer thread, serialized with stroke commits.
+    fun changeFlipbookLayer(id: Int, onComplete: (Boolean) -> Unit) {
+        val renderer = frontBufferedRenderer
+        if (renderer == null || retiringDocument || changingFlipbook || isDrawingStroke || isLiquifyDragging || fingerCandidate) {
+            onComplete(false); return
+        }
+        changingFlipbook = true
+        renderer.execute {
+            val ok = nativeBridge.setFlipbookLayer(id)
+            publishLayersFromGlThread()
+            mainHandler.post { changingFlipbook = false; onComplete(ok) }
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    fun addFlipbookLayer(onComplete: (Int) -> Unit) {
+        val renderer = frontBufferedRenderer
+        if (renderer == null || retiringDocument || changingFlipbook || isDrawingStroke || isLiquifyDragging || fingerCandidate || flipbookPlaying) {
+            onComplete(0); return
+        }
+        changingFlipbook = true
+        renderer.execute {
+            val id = nativeBridge.addFlipbookLayer()
+            publishLayersFromGlThread()
+            mainHandler.post { changingFlipbook = false; onComplete(id) }
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
 
     fun retireDocument(thumbnailWebp: ByteArray?, onComplete: (Boolean) -> Unit) {
-        if (retiringDocument || isDrawingStroke || isLiquifyDragging) {
+        if (retiringDocument || changingFlipbook || isDrawingStroke || isLiquifyDragging || fingerCandidate) {
             onComplete(false)
             return
         }
@@ -663,7 +700,7 @@ class LowLatencyCanvasView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (retiringDocument) return true
+        if (retiringDocument || changingFlipbook || flipbookPlaying) return true
         val renderer = frontBufferedRenderer ?: return false
         val isHardwarePalmCanceled =
             event.actionMasked == MotionEvent.ACTION_CANCEL ||
