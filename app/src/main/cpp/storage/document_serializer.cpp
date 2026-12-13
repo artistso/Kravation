@@ -1105,6 +1105,11 @@ bool DocumentSerializer::exportZip(const std::string& zipPath) {
 
 bool DocumentSerializer::exportDirectory(const std::string& directory, const std::string& zipPath) {
     const fs::path root(directory);
+    // Painting-only archives cannot yet represent animation. Never silently drop it.
+    std::error_code animationEc;
+    const auto animationStatus = fs::symlink_status(root / "animation", animationEc);
+    if ((animationEc && animationEc != std::errc::no_such_file_or_directory) ||
+        animationStatus.type() != fs::file_type::not_found) return false;
     std::vector<char> manifest;
     if (!readFile(root / "manifest.json", manifest)) {
         return false;
@@ -1177,9 +1182,14 @@ bool DocumentSerializer::importZip(const std::string& zipPath, const std::string
     }
     const fs::path root(destDirectory);
     std::error_code ec;
-    fs::remove_all(root, ec);
+    // Claim a new destination; never erase an existing project on import.
+    if (!fs::create_directory(root, ec) || ec) {
+        mz_zip_reader_end(&zip);
+        return false;
+    }
     fs::create_directories(root / "tiles", ec);
     if (ec) {
+        fs::remove_all(root, ec);
         mz_zip_reader_end(&zip);
         return false;
     }

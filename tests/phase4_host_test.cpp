@@ -161,6 +161,26 @@ void testJournalZipAndRecovery() {
     expect(reopened.exportZip(zip.string()), "zip export writes an artdoc");
     reopened.close();
 
+    // A painting-only export must never appear successful while dropping cels.
+    fs::create_directories(root / "animation");
+    {
+        FILE* file = std::fopen((root / "animation" / "index.bin").string().c_str(), "wb");
+        expect(file != nullptr, "animation marker can be written");
+        if (file) { std::fputs("future data", file); std::fclose(file); }
+    }
+    expect(!DocumentSerializer::exportDirectory(root.string(), zip.string()), "export refuses to omit animation data");
+    expect(fs::exists(zip), "refused export preserves the previous archive");
+    fs::remove_all(root / "animation", ec);
+
+    fs::create_directories(imported);
+    {
+        FILE* file = std::fopen((imported / "keep.txt").string().c_str(), "wb");
+        expect(file != nullptr, "existing project marker can be written");
+        if (file) { std::fputs("keep", file); std::fclose(file); }
+    }
+    expect(!DocumentSerializer::importZip(zip.string(), imported.string()), "import refuses an existing destination");
+    expect(fs::exists(imported / "keep.txt"), "existing project is not deleted by import");
+    fs::remove_all(imported, ec);
     expect(DocumentSerializer::importZip(zip.string(), imported.string()), "zip import restores a project");
     DocumentSerializer importedStore;
     expect(importedStore.open(imported.string()), "imported project opens");

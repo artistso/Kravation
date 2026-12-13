@@ -17,7 +17,10 @@ or manage lifecycle. Changing playback settings requires constructing a new
 clock. The timing and clock are tested by host tests; neither is wired into the
 app, JNI, or the rendering engine.
 
-No animation data is currently created, loaded, saved or exported by the app.
+A **standalone experimental** v1 cel index and immutable LZ4 tile store now
+exist in `animation/project_index.h` and `animation/cel_store.h`. They are host
+tested but not connected to the app or the in-memory Sequence. No animation
+data is currently created, loaded, saved or exported by the app.
 There is no animation UI, cel drawing, playback, onion skin, camera or audio.
 The animation undo history is not the existing painting undo history.
 
@@ -28,8 +31,9 @@ persistence and interchange are implemented together:
 
 * `DocumentSerializer::exportDirectory` exports only `manifest.json`, a
   thumbnail and recognized files in `tiles/`; `importZip` rejects other entries.
-  An animation sidecar or cel tile directory added without changing both paths
-  would be lost on export or rejected on import.
+  The exporter now refuses any project with an `animation` entry rather than
+  silently omitting it. Import still rejects animation entries; animation
+  interchange is not implemented. Import also refuses existing destinations.
 * Archive creation currently buffers the ZIP in memory, import reads up to
   512 MiB into memory, and each imported entry is capped at 8 MiB. Long animation
   projects require streaming and explicit size/resource limits.
@@ -66,3 +70,28 @@ persistence and interchange are implemented together:
 The limits and O(spans) edit cost in the current in-memory model are initial
 engineering bounds, not a promise of professional-scale performance. Profile and
 replace the representation as necessary before long-sequence support is claimed.
+
+## Experimental cel store v1
+
+The separate binary `animation/index.bin` has magic/version `KRANIM01`, a CRC32,
+bounded counts and sizes, dimensions, frame-rate, named tracks, half-open
+exposures, cel IDs and references to immutable sparse 256×256 RGBA16F LZ4 tile
+blobs. Blob references include length and CRC32; load validates each unique
+blob including full-size decompression. CRC32 detects accidental corruption, not
+malicious modification. IDs can share a tile without copying. Version mismatch,
+invalid references, corrupt blobs and invalid ranges fail closed.
+
+A single project writer must write and sync new immutable blob files before
+atomically replacing and syncing the index. Failed commits leave the old index;
+a directory-sync failure after rename reports uncertain durability and requires
+reopening to reconcile. Existing unsupported or corrupt indices cannot be
+overwritten. This is a private-project-directory API, not a concurrent or
+untrusted-filesystem security boundary. There is no garbage collection: failed
+writes and old versions may leave unreferenced blobs, deliberately retained
+until recovery, backup and undo ownership are specified. Decompression and
+validation are synchronous and must not run on the drawing path.
+
+The schema and format are experimental until archive, gallery, rendering,
+recovery, Android filesystem and compatibility tests are complete. These host
+tests do not establish power-loss behavior on every Android filesystem. Do not
+enable animation editing or put user artwork in this store yet.

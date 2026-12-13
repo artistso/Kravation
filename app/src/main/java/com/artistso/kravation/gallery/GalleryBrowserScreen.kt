@@ -559,7 +559,7 @@ private suspend fun importAny(
     }
     cache.delete()
     if (!ok) {
-        dest.deleteRecursively()
+        if (!isZip || isImage) dest.deleteRecursively()
         return@withContext null
     }
     val manifest = ManifestCodec.parse(File(dest, "manifest.json").readText()) ?: return@withContext null
