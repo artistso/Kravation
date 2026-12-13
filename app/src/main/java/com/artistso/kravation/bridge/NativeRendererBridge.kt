@@ -1,10 +1,23 @@
 package com.artistso.kravation.bridge
 
+import android.app.ActivityManager
+import android.content.Context
 import android.content.res.AssetManager
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.pow
+
+data class LayerSnapshot(
+    val id: Int,
+    val visible: Boolean,
+    val alphaLock: Boolean,
+    val clippingMask: Boolean,
+    val selected: Boolean,
+    val blendMode: Int,
+    val opacity: Float,
+    val tileCount: Int,
+)
 
 class NativeRendererBridge(assetManager: AssetManager) {
     companion object {
@@ -15,6 +28,32 @@ class NativeRendererBridge(assetManager: AssetManager) {
         // Stride: [x, y, pressure, tilt, orientation, isPredicted]
         const val FLOATS_PER_POINT = 6
         const val MAX_BATCH_POINTS = 1024
+        const val MAX_LAYERS = 24
+        const val LAYER_STRIDE = 5
+
+        const val LAYER_VISIBLE = 1
+        const val LAYER_ALPHA_LOCK = 2
+        const val LAYER_CLIPPING = 4
+        const val LAYER_SELECTED = 8
+
+        val BLEND_MODE_NAMES = listOf(
+            "Normal",
+            "Multiply",
+            "Screen",
+            "Overlay",
+            "Color Dodge",
+            "Color Burn",
+            "Linear Burn",
+            "Add",
+            "Soft Light",
+        )
+
+        fun availMemBytes(context: Context): Long {
+            val info = ActivityManager.MemoryInfo()
+            val activityManager = context.getSystemService(ActivityManager::class.java)
+            activityManager.getMemoryInfo(info)
+            return info.availMem
+        }
 
         private fun srgbChannelToLinear(c: Float): Float {
             val clamped = c.coerceIn(0f, 1f)
@@ -193,6 +232,69 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    fun setAvailMem(availMem: Long) {
+        val h = nativeHandle
+        if (h != 0L && availMem > 0L) {
+            nativeSetAvailMem(h, availMem)
+        }
+    }
+
+    fun layerGeneration(): Int {
+        val h = nativeHandle
+        return if (h != 0L) nativeLayerGeneration(h) else 0
+    }
+
+    fun copyLayers(out: IntArray): Int {
+        val h = nativeHandle
+        if (h == 0L || out.size < LAYER_STRIDE) return 0
+        return nativeCopyLayers(h, out)
+    }
+
+    fun addLayer(): Int {
+        val h = nativeHandle
+        return if (h != 0L) nativeAddLayer(h) else 0
+    }
+
+    fun deleteLayer(id: Int): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeDeleteLayer(h, id)
+    }
+
+    fun selectLayer(id: Int) {
+        val h = nativeHandle
+        if (h != 0L) nativeSelectLayer(h, id)
+    }
+
+    fun moveLayer(id: Int, hudDelta: Int) {
+        val h = nativeHandle
+        if (h != 0L) nativeMoveLayer(h, id, hudDelta)
+    }
+
+    fun setLayerVisible(id: Int, visible: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetLayerVisible(h, id, visible)
+    }
+
+    fun setLayerAlphaLock(id: Int, locked: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetLayerAlphaLock(h, id, locked)
+    }
+
+    fun setLayerClipping(id: Int, clipping: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetLayerClipping(h, id, clipping)
+    }
+
+    fun setLayerOpacity(id: Int, opacity: Float) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetLayerOpacity(h, id, opacity)
+    }
+
+    fun setLayerBlendMode(id: Int, mode: Int) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetLayerBlendMode(h, id, mode)
+    }
+
     fun releaseEngine() {
         val h = nativeHandle
         if (h != 0L) {
@@ -259,4 +361,16 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeClearCanvasOnGlThread(handle: Long)
     private external fun nativeReleaseGlResources(handle: Long)
     private external fun nativeDestroyEngine(handle: Long)
+    private external fun nativeSetAvailMem(handle: Long, availMem: Long)
+    private external fun nativeLayerGeneration(handle: Long): Int
+    private external fun nativeCopyLayers(handle: Long, out: IntArray): Int
+    private external fun nativeAddLayer(handle: Long): Int
+    private external fun nativeDeleteLayer(handle: Long, layerId: Int): Boolean
+    private external fun nativeSelectLayer(handle: Long, layerId: Int): Boolean
+    private external fun nativeMoveLayer(handle: Long, layerId: Int, hudDelta: Int): Boolean
+    private external fun nativeSetLayerVisible(handle: Long, layerId: Int, visible: Boolean)
+    private external fun nativeSetLayerAlphaLock(handle: Long, layerId: Int, locked: Boolean)
+    private external fun nativeSetLayerClipping(handle: Long, layerId: Int, clipping: Boolean)
+    private external fun nativeSetLayerOpacity(handle: Long, layerId: Int, opacity: Float)
+    private external fun nativeSetLayerBlendMode(handle: Long, layerId: Int, mode: Int)
 }

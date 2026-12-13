@@ -1,5 +1,6 @@
 package com.artistso.kravation
 
+import android.content.ComponentCallbacks2
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,6 +24,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +41,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.artistso.kravation.bridge.LayerSnapshot
 import com.artistso.kravation.bridge.NativeRendererBridge
 import com.artistso.kravation.input.LowLatencyCanvasView
 import kotlin.math.abs
@@ -145,11 +148,20 @@ class MainActivity : ComponentActivity() {
         }
 
         nativeBridge = NativeRendererBridge(assets)
+        nativeBridge.setAvailMem(NativeRendererBridge.availMemBytes(this))
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 KravationStudioWorkspace(nativeBridge = nativeBridge)
             }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!::nativeBridge.isInitialized) return
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            nativeBridge.setAvailMem(NativeRendererBridge.availMemBytes(this))
         }
     }
 
@@ -178,6 +190,10 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
     var tileMaxY by remember { mutableIntStateOf(0) }
     var undoCount by remember { mutableIntStateOf(0) }
     var redoCount by remember { mutableIntStateOf(0) }
+    var layersOpen by remember { mutableStateOf(false) }
+    var layers by remember { mutableStateOf(emptyList<LayerSnapshot>()) }
+    var layerNames by remember { mutableStateOf(mapOf<Int, String>()) }
+    var nextLayerName by remember { mutableIntStateOf(1) }
     val gpuBadgeText = remember(nativeBridge) { nativeBridge.getGpuStatus() }
 
     LaunchedEffect(selectedBrushIndex, selectedSwatchIndex, selectedSizeIndex, grainLocked, heightTooth) {
@@ -232,6 +248,20 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
                     undoCount = undo
                     redoCount = redo
                 }
+                view.onLayersChanged = { incoming ->
+                    val named = layerNames.toMutableMap()
+                    var nextName = nextLayerName
+                    for (layer in incoming) {
+                        if (layer.id !in named) {
+                            named[layer.id] = "Layer $nextName"
+                            nextName += 1
+                        }
+                    }
+                    named.keys.retainAll(incoming.map { it.id }.toSet())
+                    layerNames = named
+                    nextLayerName = nextName
+                    layers = incoming
+                }
                 view.publishViewport()
             },
             onRelease = { view ->
@@ -279,6 +309,11 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
                         label = if (redoCount > 0) "Redo $redoCount" else "Redo",
                         selected = redoCount > 0,
                         onClick = { canvasViewRef?.requestRedo() }
+                    )
+                    HudChip(
+                        label = if (layersOpen) "Layers On" else "Layers",
+                        selected = layersOpen,
+                        onClick = { layersOpen = !layersOpen }
                     )
                     HudChip(
                         label = "Clear",
@@ -342,6 +377,16 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
                         )
                     }
                 }
+            }
+        }
+
+        if (layersOpen) {
+            Box(modifier = Modifier.align(Alignment.CenterStart).fillMaxHeight()) {
+                LayersPanel(
+                    layers = layers,
+                    names = layerNames,
+                    canvas = canvasViewRef,
+                )
             }
         }
     }

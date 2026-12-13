@@ -187,6 +187,9 @@ bool VulkanContext::initialize(bool enableValidationLayers) {
         .pNext = hasDescriptorIndexing ? &supportedIndexing : nullptr,
     };
     vkGetPhysicalDeviceFeatures2(physicalDevice, &supportedFeatures2);
+    bindlessCompositeReady = hasDescriptorIndexing &&
+        supportedIndexing.shaderSampledImageArrayNonUniformIndexing &&
+        supportedIndexing.descriptorBindingPartiallyBound;
 
     VkPhysicalDeviceDescriptorIndexingFeaturesEXT enabledIndexing = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT,
@@ -273,9 +276,10 @@ bool VulkanContext::initialize(bool enableValidationLayers) {
         }
     }
 
-    LOGI("VulkanContext initialized successfully (foreignQueue=%d, bindless=%d)",
+    LOGI("VulkanContext initialized successfully (foreignQueue=%d, bindless=%d, composite=%d)",
          hasForeignQueueFamily ? 1 : 0,
-         hasDescriptorIndexing ? 1 : 0);
+         hasDescriptorIndexing ? 1 : 0,
+         bindlessCompositeReady ? 1 : 0);
     return true;
 }
 

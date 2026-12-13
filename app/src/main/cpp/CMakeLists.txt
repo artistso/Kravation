@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22.1)
-project("artengine_native" LANGUAGES CXX)
+project("artengine_native" LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,11 +12,15 @@ add_library(artengine_native SHARED
     core/vulkan_stroke_compositor.cpp
     interop/ahb_interop.cpp
     gles/gles_stroke_renderer.cpp
+    layers/vulkan_tile_pool.cpp
+    layers/layer_document.cpp
+    third_party/lz4/lz4.c
     jni_bridge.cpp
 )
 
 target_include_directories(artengine_native PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4
 )
 
 target_link_libraries(artengine_native PRIVATE
