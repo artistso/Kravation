@@ -13,7 +13,6 @@ class GlesStrokeRenderer {
 private:
     EGLContext boundEglContext_ = EGL_NO_CONTEXT;
 
-    // Brush instanced stamp pipeline
     GLuint stampProgram_ = 0;
     GLuint stampVao_ = 0;
     GLuint stampQuadVbo_ = 0;
@@ -26,19 +25,20 @@ private:
     GLint locStampGrainContrast_ = -1;
     GLint locStampGrainBlend_ = -1;
 
-    // Committed canvas blit pipeline
     GLuint blitProgram_ = 0;
     GLuint blitVao_ = 0;
     GLuint blitQuadVbo_ = 0;
     GLint locBlitViewProj_ = -1;
     GLint locBlitCanvasSize_ = -1;
     GLint locBlitCanvasTex_ = -1;
+    GLint locBlitIsolate_ = -1;
+    GLint locBlitZoom_ = -1;
 
-    // Default procedural brush Shape (R8) & Paper Grain (R8 repeat) textures
-    GLuint defaultShapeTex_ = 0;
-    GLuint defaultGrainTex_ = 0;
+    static constexpr int kShapeCount = 3;
+    static constexpr int kGrainCount = 2;
+    GLuint shapeTextures_[kShapeCount] = {};
+    GLuint grainTextures_[kGrainCount] = {};
 
-    // EGL_ANDROID_native_fence_sync entrypoints
     PFNEGLCREATESYNCKHRPROC pfnEglCreateSyncKHR_ = nullptr;
     PFNEGLDESTROYSYNCKHRPROC pfnEglDestroySyncKHR_ = nullptr;
     PFNEGLDUPNATIVEFENCEFDANDROIDPROC pfnEglDupNativeFenceFDANDROID_ = nullptr;
@@ -46,28 +46,63 @@ private:
     PFNEGLCLIENTWAITSYNCKHRPROC pfnEglClientWaitSyncKHR_ = nullptr;
 
     void createProceduralBrushTextures();
+    void bindBrushTextures(int shapeId, int grainId);
+    void drawInstances(
+        GLuint targetFbo,
+        uint32_t viewportW,
+        uint32_t viewportH,
+        const float viewProj[16],
+        const float linearRgbaColor[4],
+        float grainContrast,
+        float grainBlend,
+        int shapeId,
+        int grainId,
+        const BrushStampInstance* stamps,
+        size_t stampCount
+    );
 
 public:
     bool ensureInitialized(AAssetManager* assetManager);
     bool isContextCurrent() const;
 
-    // Draws incremental stamps into both SharedStrokeSurface (glFbo) and GLFrontBufferedRenderer target FBO
-    void renderStampBatch(
+    // Real stamps accumulate coverage in SharedStrokeSurface. Master opacity is not applied here.
+    void renderRealStampsToStrokeSurface(
         GLuint sharedStrokeFbo,
         uint32_t logicalW,
         uint32_t logicalH,
-        const float logicalOrthoMatrix[16],
-        GLuint frontTargetFbo,
-        uint32_t frontBufferW,
-        uint32_t frontBufferH,
-        const float frontViewProjMatrix[16],
+        const float canvasOrtho[16],
         const float linearRgbaColor[4],
         float grainContrast,
         float grainBlend,
+        int shapeId,
+        int grainId,
         const std::vector<BrushStampInstance>& realStamps
     );
 
-    // Renders dark studio backdrop + committed Vulkan RGBA16F canvas texture into multi-buffered FBO
+    // Rebuilds the front buffer from the stroke surface (opacity applied once) and, if present,
+    // draws predicted nibs inside a tight scissor. Predicted stamps never touch the stroke FBO.
+    void presentActiveStrokeToFrontBuffer(
+        GLuint strokeTexture,
+        uint32_t logicalW,
+        uint32_t logicalH,
+        GLuint frontTargetFbo,
+        uint32_t frontBufferW,
+        uint32_t frontBufferH,
+        const float frontViewProj[16],
+        float isolateOpacity,
+        const float linearRgbaColor[4],
+        float grainContrast,
+        float grainBlend,
+        int shapeId,
+        int grainId,
+        const std::vector<BrushStampInstance>& predictedStamps,
+        bool scissorPredicted,
+        int scissorX,
+        int scissorY,
+        int scissorW,
+        int scissorH
+    );
+
     void renderCommittedCanvasToTarget(
         GLuint committedCanvasTexId,
         uint32_t logicalW,
@@ -75,15 +110,12 @@ public:
         GLuint multiTargetFbo,
         uint32_t multiBufferW,
         uint32_t multiBufferH,
-        const float multiViewProjMatrix[16]
+        const float multiViewProjMatrix[16],
+        float zoomScale
     );
 
-    // Flushes GLES commands and exports an Android sync FD for Vulkan's importEglFenceIntoSemaphore()
     int exportCommitFenceFd();
-
-    // Imports and GPU-waits on a Vulkan exported native fence FD
     void waitOnVulkanFenceFd(int syncFd);
-
     void clearFboTransparent(GLuint fbo, uint32_t w, uint32_t h);
     void destroyGl();
 };

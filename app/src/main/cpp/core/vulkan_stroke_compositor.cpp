@@ -168,10 +168,17 @@ bool VulkanStrokeCompositor::initialize(const VulkanContext& vkCtx, AAssetManage
         return false;
     }
 
+    VkPushConstantRange pushRange = {
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        .offset = 0,
+        .size = sizeof(float),
+    };
     VkPipelineLayoutCreateInfo plInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
         .pSetLayouts = &descSetLayout_,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushRange,
     };
     if (vkCreatePipelineLayout(device, &plInfo, nullptr, &pipelineLayout_) != VK_SUCCESS) {
         LOGE("vkCreatePipelineLayout failed");
@@ -391,6 +398,7 @@ int VulkanStrokeCompositor::commitStroke(
     VulkanContext& vkCtx,
     SharedStrokeSurface& activeStroke,
     SharedStrokeSurface& committedCanvas,
+    float masterOpacity,
     int eglFenceFd
 ) {
     if (pipeline_ == VK_NULL_HANDLE || vkCtx.device == VK_NULL_HANDLE) {
@@ -489,6 +497,17 @@ int VulkanStrokeCompositor::commitStroke(
         0,
         1, &descSet_,
         0, nullptr
+    );
+    float isolateOpacity = masterOpacity;
+    if (isolateOpacity < 0.0f) isolateOpacity = 0.0f;
+    if (isolateOpacity > 1.0f) isolateOpacity = 1.0f;
+    vkCmdPushConstants(
+        cmdBuf_,
+        pipelineLayout_,
+        VK_SHADER_STAGE_FRAGMENT_BIT,
+        0,
+        sizeof(float),
+        &isolateOpacity
     );
     vkCmdDraw(cmdBuf_, 3, 1, 0, 0);
 

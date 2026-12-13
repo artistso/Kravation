@@ -13,8 +13,8 @@ android {
         applicationId = "com.artistso.kravation"
         minSdk = 29 // Required for native AHardwareBuffer & Vulkan 1.1+ external memory
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-phase1"
+        versionCode = 2
+        versionName = "0.2.0-phase2"
 
         ndk {
             // Target modern ARM64 Android tablets (Galaxy Tab S, Pixel Tablet, OnePlus Pad)
@@ -40,6 +40,10 @@ android {
         compose = true
     }
 
+    sourceSets.getByName("main").assets.srcDir(
+        layout.buildDirectory.dir("generated/spirvAssets")
+    )
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -62,13 +66,16 @@ val validateShadersWithGlslang by tasks.registering {
     val vulkanShaderDir = file("src/main/shaders")
     val glesShaderDir = file("src/main/assets/shaders")
     val validationOutDir = layout.buildDirectory.dir("intermediates/glslang_validation")
+    val spirvAssetDir = layout.buildDirectory.dir("generated/spirvAssets/shaders")
 
     inputs.dir(vulkanShaderDir)
     inputs.dir(glesShaderDir)
     outputs.dir(validationOutDir)
+    outputs.dir(spirvAssetDir)
 
     doLast {
         val outDir = validationOutDir.get().asFile.apply { mkdirs() }
+        val spirvDir = spirvAssetDir.get().asFile.apply { mkdirs() }
 
         val vulkanShaders = vulkanShaderDir.listFiles()
             ?.filter { it.isFile && it.extension in setOf("vert", "frag", "comp") }
@@ -81,7 +88,7 @@ val validateShadersWithGlslang by tasks.registering {
             .orEmpty()
 
         for (shader in vulkanShaders) {
-            val outSpv = File(outDir, "${shader.name}.spv")
+            val outSpv = File(spirvDir, "${shader.name}.spv")
             val proc = ProcessBuilder(
                 "glslangValidator", "-V", shader.absolutePath, "-o", outSpv.absolutePath
             ).redirectErrorStream(true).start()
@@ -108,6 +115,10 @@ val validateShadersWithGlslang by tasks.registering {
 }
 
 tasks.named("preBuild") {
+    dependsOn(validateShadersWithGlslang)
+}
+
+tasks.matching { it.name == "mergeDebugAssets" || it.name == "mergeReleaseAssets" }.configureEach {
     dependsOn(validateShadersWithGlslang)
 }
 
