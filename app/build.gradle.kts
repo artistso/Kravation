@@ -13,8 +13,8 @@ android {
         applicationId = "com.artistso.kravation"
         minSdk = 29 // Required for native AHardwareBuffer & Vulkan 1.1+ external memory
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.5.4-studio"
+        versionCode = 10
+        versionName = "0.6.0-hive"
 
         ndk {
             // Target modern ARM64 Android tablets (Galaxy Tab S, Pixel Tablet, OnePlus Pad)

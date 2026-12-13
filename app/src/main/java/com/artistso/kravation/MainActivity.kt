@@ -42,11 +42,11 @@ class MainActivity : ComponentActivity() {
             var openProject by remember { mutableStateOf<GalleryProject?>(null) }
             var refreshKey by remember { mutableIntStateOf(0) }
             MaterialTheme(colorScheme = darkColorScheme(
-                primary = Color(0xFFFF795F),
-                onPrimary = Color(0xFF251712),
-                background = Color(0xFF101318),
-                surface = Color(0xFF1A1F26),
-                onSurface = Color(0xFFF4F3F0),
+                primary = Color(0xFFFFC857),
+                onPrimary = Color(0xFF241A0A),
+                background = Color(0xFF111210),
+                surface = Color(0xFF1E201C),
+                onSurface = Color(0xFFFFF3D7),
             )) {
                 val project = openProject
                 if (project == null) {

@@ -65,18 +65,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.artistso.kravation.bridge.NativeRendererBridge
+import com.artistso.kravation.ui.HiveCellShape
+import com.artistso.kravation.ui.HivePanelShape
+import com.artistso.kravation.ui.HiveGold
+import com.artistso.kravation.ui.HiveInk
+import com.artistso.kravation.ui.HiveLine
+import com.artistso.kravation.ui.HiveMuted
+import com.artistso.kravation.ui.HiveText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-private val Ink = Color(0xFF101318)
-private val Glass = Color(0xFF1A1F26)
-private val Line = Color(0x26FFFFFF)
-private val Accent = Color(0xFFFF795F)
-private val Muted = Color(0xFFA6AFBB)
-private val PaperText = Color(0xFFF4F3F0)
+private val Ink = HiveInk
+private val Glass = Color(0xFF1E201C)
+private val Line = HiveLine
+private val Accent = HiveGold
+private val Muted = HiveMuted
+private val PaperText = HiveText
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -126,7 +133,7 @@ fun GalleryBrowserScreen(
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = if (compact) 18.dp else 32.dp, vertical = 20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Box(
-                    modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(Accent),
+                    modifier = Modifier.size(42.dp).clip(HiveCellShape).background(Accent),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("K", color = Color(0xFF221713), fontWeight = FontWeight.Black, fontSize = 23.sp)
@@ -159,8 +166,8 @@ fun GalleryBrowserScreen(
             if (projects.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(bottom = 24.dp)
-                        .clip(RoundedCornerShape(18.dp)).background(Glass)
-                        .border(1.dp, Line, RoundedCornerShape(18.dp)),
+                        .clip(HivePanelShape).background(Glass)
+                        .border(1.dp, Line, HivePanelShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -263,9 +270,9 @@ private fun ProjectCard(
     val manifest = project.manifest
     Column(
         modifier = Modifier
-            .clip(RoundedCornerShape(18.dp))
+            .clip(HivePanelShape)
             .background(Glass)
-            .border(1.dp, Line, RoundedCornerShape(18.dp))
+            .border(1.dp, Line, HivePanelShape)
             .clickable(onClick = onOpen)
             .padding(10.dp),
     ) {
@@ -273,7 +280,7 @@ private fun ProjectCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(168.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(HivePanelShape)
                 .background(parseHex(manifest.backgroundColor)),
         ) {
             if (project.thumbnail != null) {
@@ -435,11 +442,11 @@ private fun GalleryButton(label: String, filled: Boolean = false, onClick: () ->
         fontSize = 13.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(HiveCellShape)
             .background(if (filled) Accent else Color(0x12FFFFFF))
-            .border(1.dp, if (filled) Accent else Line, RoundedCornerShape(10.dp))
+            .border(1.dp, if (filled) Accent else Line, HiveCellShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 9.dp),
     )
 }
 

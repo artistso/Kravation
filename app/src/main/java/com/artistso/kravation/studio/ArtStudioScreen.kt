@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -79,6 +81,8 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +97,13 @@ import com.artistso.kravation.bridge.NativeRendererBridge
 import com.artistso.kravation.debug.DebugOverlay
 import com.artistso.kravation.gallery.GalleryProject
 import com.artistso.kravation.input.LowLatencyCanvasView
+import com.artistso.kravation.ui.HiveCellShape
+import com.artistso.kravation.ui.HivePanelShape
+import com.artistso.kravation.ui.HiveGold
+import com.artistso.kravation.ui.HiveSurface
+import com.artistso.kravation.ui.HiveLine
+import com.artistso.kravation.ui.HiveMuted
+import com.artistso.kravation.ui.HiveText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -101,11 +112,11 @@ import java.io.File
 import kotlin.math.atan2
 import kotlin.math.roundToInt
 
-private val Glass = Color(0xF2171B21)
-private val Line = Color(0x2BFFFFFF)
-private val Accent = Color(0xFFFF795F)
-private val Muted = Color(0xFFA6AFBB)
-private val TextBright = Color(0xFFF4F3F0)
+private val Glass = HiveSurface
+private val Line = HiveLine
+private val Accent = HiveGold
+private val Muted = HiveMuted
+private val TextBright = HiveText
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -130,6 +141,10 @@ fun ArtStudioScreen(
     val brushPrefs = remember(context) { context.getSharedPreferences("brush_slots", android.content.Context.MODE_PRIVATE) }
     var brushSlots by remember { mutableStateOf((0 until 4).map { BrushSlot.decode(brushPrefs.getString("slot_$it", null)) }) }
     var selectedBrushSlot by remember { mutableIntStateOf(0) }
+    val hivePrefs = remember(context) { context.getSharedPreferences("hive_palette", android.content.Context.MODE_PRIVATE) }
+    var hiveX by remember { mutableFloatStateOf(hivePrefs.getFloat("x", 0.13f).coerceIn(0f, 1f)) }
+    var hiveY by remember { mutableFloatStateOf(hivePrefs.getFloat("y", 0.57f).coerceIn(0f, 1f)) }
+    var hiveExpanded by remember { mutableStateOf(false) }
     val guideMatrix = remember { FloatArray(9) { if (it == 0 || it == 4 || it == 8) 1f else 0f } }
 
     fun pushFilterPreview(draft: FilterDraft) {
@@ -246,7 +261,27 @@ fun ArtStudioScreen(
         canvasView?.setEraser(ui.tool == StudioTool.Eraser)
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF101114))) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color(0xFF111210))) {
+        val density = LocalDensity.current
+        val screenW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val screenH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val cellW = with(density) { 66.dp.toPx() }
+        val cellH = with(density) { 58.dp.toPx() }
+        val radiusX = if (hiveExpanded) cellW * 1.25f else cellW / 2f
+        val radiusY = if (hiveExpanded) cellH * 1.5f else cellH / 2f
+        val centerX = (hiveX * screenW).coerceIn(radiusX.coerceAtMost(screenW / 2f), (screenW - radiusX).coerceAtLeast(screenW / 2f))
+        val centerY = (hiveY * screenH).coerceIn(radiusY.coerceAtMost(screenH / 2f), (screenH - radiusY).coerceAtLeast(screenH / 2f))
+        fun panelModifier(desiredWidth: Dp): Modifier {
+            val widthDp = minOf(desiredWidth, (maxWidth - 16.dp).coerceAtLeast(100.dp))
+            val widthPx = with(density) { widthDp.toPx() }
+            val gap = with(density) { 42.dp.toPx() }
+            val margin = with(density) { 8.dp.toPx() }
+            val sideX = if (centerX < screenW / 2f) centerX + gap else centerX - gap - widthPx
+            val x = sideX.coerceIn(margin, (screenW - widthPx - margin).coerceAtLeast(margin))
+            val y = (centerY - with(density) { 140.dp.toPx() }).coerceIn(margin, (screenH - with(density) { 120.dp.toPx() }).coerceAtLeast(margin))
+            return Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                .width(widthDp).heightIn(max = with(density) { (screenH - y - margin).coerceAtLeast(0f).toDp() })
+        }
         AndroidView(
             factory = { ctx ->
                 LowLatencyCanvasView(ctx, nativeBridge).apply {
@@ -300,86 +335,52 @@ fun ArtStudioScreen(
             viewportTick = viewportTick,
         )
 
-        // A narrow, responsive rail keeps the working canvas open on phones and tablets.
-        BoxWithConstraints(
-            modifier = Modifier.align(Alignment.CenterStart)
-                .padding(start = 10.dp, top = 68.dp, bottom = 10.dp)
-                .width(68.dp).fillMaxHeight(),
-        ) {
-            val controlHeight = ((maxHeight.value - 152f) / 2f).coerceIn(30f, 96f).dp
-            GlassColumn(Modifier.fillMaxSize()) {
-                RailSlider("SIZE", "${ui.sizePx.roundToInt()}", CanvasUiState.sizeToSlider(ui.sizePx), controlHeight) {
-                    ui = ui.copy(sizePx = CanvasUiState.sliderToSize(it))
+        HivePalette(
+            centerX = centerX, centerY = centerY, cellWidthPx = cellW, cellHeightPx = cellH,
+            expanded = hiveExpanded, color = ui.color,
+            brushSelected = ui.tool == StudioTool.Brush && !ui.effectActive,
+            eraserSelected = ui.tool == StudioTool.Eraser && !ui.effectActive,
+            onToggle = {
+                if (ui.effectActive) closeEffectSession(commit = false)
+                ui = ui.copy(popover = null)
+                hiveExpanded = !hiveExpanded
+            },
+            onMove = { dx, dy ->
+                hiveX = ((centerX + dx) / screenW).coerceIn(0f, 1f)
+                hiveY = ((centerY + dy) / screenH).coerceIn(0f, 1f)
+            },
+            onMoveEnd = { hivePrefs.edit().putFloat("x", hiveX).putFloat("y", hiveY).apply() },
+            onChoose = { choice ->
+                if (ui.effectActive) closeEffectSession(commit = false)
+                hiveExpanded = false
+                when (choice) {
+                    HiveChoice.Brush -> ui = ui.copy(tool = StudioTool.Brush, popover = StudioPopover.Brush)
+                    HiveChoice.Eraser -> ui = ui.copy(tool = StudioTool.Eraser, popover = StudioPopover.Brush)
+                    HiveChoice.Color -> ui = ui.copy(popover = StudioPopover.Color)
+                    HiveChoice.Layers -> ui = ui.copy(popover = StudioPopover.Layers)
+                    HiveChoice.Actions -> ui = ui.copy(popover = StudioPopover.Actions)
+                    HiveChoice.Effects -> {
+                        canvasView?.beginEffectSession()
+                        ui = ui.copy(effectActive = true, popover = StudioPopover.Adjustments, filter = FilterDraft())
+                    }
                 }
-                RailSlider("OPACITY", "${(ui.opacity * 100).roundToInt()}%", (ui.opacity - 0.02f) / 0.98f, controlHeight) {
-                    ui = ui.copy(opacity = 0.02f + it * 0.98f)
-                }
-                Spacer(Modifier.weight(1f, fill = false))
-                RailIcon(Icons.Outlined.Colorize, "Pick color", ui.eyedropperArmed) {
-                    ui = ui.copy(eyedropperArmed = !ui.eyedropperArmed)
-                }
-                Row(horizontalArrangement = Arrangement.Center, modifier = Modifier.fillMaxWidth()) {
-                    RailIcon(Icons.Outlined.Undo, "Undo", false, undoCount > 0) { canvasView?.requestUndo() }
-                    RailIcon(Icons.Outlined.Redo, "Redo", false, redoCount > 0) { canvasView?.requestRedo() }
-                }
-            }
-        }
-
-        StudioTopBar(modifier = Modifier.align(Alignment.TopCenter).padding(horizontal = 10.dp, vertical = 10.dp)) {
-            TopTool(Icons.Outlined.ArrowBack, "Gallery", false) { leave() }
-            TopDivider()
-            TopTool(Icons.Outlined.Brush, "Brush", ui.tool == StudioTool.Brush && !ui.effectActive) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                ui = ui.copy(tool = StudioTool.Brush, popover = null)
-            }
-            TopTool(Icons.Outlined.FormatColorReset, "Eraser", ui.tool == StudioTool.Eraser && !ui.effectActive) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                ui = ui.copy(tool = StudioTool.Eraser, popover = null)
-            }
-            TopTool(Icons.Outlined.Tune, "Studio", ui.popover == StudioPopover.Brush) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Brush))
-            }
-            TopDivider()
-            TopTool(Icons.Outlined.Layers, "Layers", ui.popover == StudioPopover.Layers) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Layers))
-            }
-            Column(
-                modifier = Modifier.width(52.dp).height(46.dp).clip(RoundedCornerShape(10.dp))
-                    .clickable {
-                        if (ui.effectActive) closeEffectSession(commit = false)
-                        ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Color))
-                    }.semantics { contentDescription = "Color" },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Box(Modifier.size(20.dp).clip(CircleShape).background(ui.color).border(1.5.dp, TextBright, CircleShape))
-                Text("Color", color = Muted, fontSize = 9.sp, lineHeight = 11.sp)
-            }
-            TopTool(Icons.Outlined.AutoAwesome, "Effects", ui.popover == StudioPopover.Adjustments || ui.effectActive) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                else {
-                    canvasView?.beginEffectSession()
-                    ui = ui.copy(effectActive = true, popover = StudioPopover.Adjustments, filter = FilterDraft())
-                }
-            }
-            TopTool(Icons.Outlined.GridOn, "Guides", ui.popover == StudioPopover.Guides || ui.guideMode != DrawingGuideMode.Off) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Guides))
-            }
-            TopDivider()
-            TopTool(Icons.Outlined.Settings, "Actions", ui.popover == StudioPopover.Actions) {
-                if (ui.effectActive) closeEffectSession(commit = false)
-                ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Actions))
-            }
-            TopTool(Icons.Outlined.BugReport, "Debug", ui.debugOpen) { ui = ui.copy(debugOpen = !ui.debugOpen) }
-            if (notice != null) Text(notice ?: "", color = Accent, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 8.dp))
-        }
+            },
+        )
 
         if (ui.popover == StudioPopover.Actions) {
-            Popover(Modifier.align(Alignment.TopStart).padding(start = 88.dp, top = 72.dp, bottom = 10.dp).width(240.dp)) {
+            Popover(panelModifier(240.dp)) {
                 PanelTitle("ACTIONS")
+                if (notice != null) Text(notice ?: "", color = Accent, fontSize = 11.sp)
+                ActionRow("Gallery") { leave() }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioChip("Undo $undoCount", false) { canvasView?.requestUndo() }
+                    StudioChip("Redo $redoCount", false) { canvasView?.requestRedo() }
+                    StudioChip("Pick", ui.eyedropperArmed) {
+                        ui = ui.copy(eyedropperArmed = !ui.eyedropperArmed, popover = null)
+                    }
+                }
+                ActionRow("Drawing guides") { ui = ui.copy(popover = StudioPopover.Guides) }
+                ActionRow("Debugger") { ui = ui.copy(debugOpen = !ui.debugOpen, popover = null) }
                 ActionRow("Export .artdoc") {
                     ui = ui.copy(popover = null)
                     exportDoc.launch("${project.manifest.title}.artdoc")
@@ -398,7 +399,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Guides) {
-            Popover(Modifier.align(Alignment.TopStart).padding(start = 88.dp, top = 72.dp, bottom = 10.dp).width(260.dp)) {
+            Popover(panelModifier(260.dp)) {
                 PanelTitle("DRAWING GUIDES")
                 GuidesPanel(
                     quickShapeEnabled = ui.quickShapeEnabled,
@@ -415,7 +416,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Adjustments) {
-            Popover(Modifier.align(Alignment.TopStart).padding(start = 88.dp, top = 72.dp, bottom = 10.dp).width(296.dp)) {
+            Popover(panelModifier(296.dp)) {
                 PanelTitle("ADJUSTMENTS")
                 AdjustmentsPanel(
                     draft = ui.filter,
@@ -435,8 +436,14 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Brush) {
-            Popover(Modifier.align(Alignment.TopEnd).padding(end = 10.dp, top = 72.dp, bottom = 10.dp).width(280.dp)) {
+            Popover(panelModifier(280.dp)) {
                 PanelTitle("BRUSH STUDIO")
+                Text("Size  ${ui.sizePx.roundToInt()} px", color = Muted, fontSize = 11.sp)
+                Slider(value = CanvasUiState.sizeToSlider(ui.sizePx),
+                    onValueChange = { ui = ui.copy(sizePx = CanvasUiState.sliderToSize(it)) }, colors = sliderColors())
+                Text("Opacity  ${(ui.opacity * 100).roundToInt()}%", color = Muted, fontSize = 11.sp)
+                Slider(value = ui.opacity, onValueChange = { ui = ui.copy(opacity = it) },
+                    valueRange = 0.02f..1f, colors = sliderColors())
                 CanvasUiState.presets.forEach { preset ->
                     StudioChip(preset.name, ui.presetName == preset.name) {
                         ui = ui.copy(
@@ -495,7 +502,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Layers) {
-            Popover(Modifier.align(Alignment.TopEnd).padding(end = 10.dp, top = 72.dp, bottom = 10.dp).width(300.dp).fillMaxHeight(0.72f)) {
+            Popover(panelModifier(300.dp)) {
                 PanelTitle("LAYERS")
                 LayersEditor(
                     layers = layers,
@@ -509,100 +516,13 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Color) {
-            Popover(Modifier.align(Alignment.TopEnd).padding(end = 10.dp, top = 72.dp, bottom = 10.dp).width(280.dp)) {
+            Popover(panelModifier(280.dp)) {
                 PanelTitle("COLOR")
                 ColorEditor(color = ui.color, recent = ui.recentColors) { ui = ui.withColor(it) }
             }
         }
         if (ui.debugOpen) {
             DebugOverlay(nativeBridge = nativeBridge, modifier = Modifier.align(Alignment.BottomStart))
-        }
-    }
-}
-
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-private fun StudioTopBar(modifier: Modifier, content: @Composable RowScope.() -> Unit) {
-    Box(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Glass)
-            .border(1.dp, Line, RoundedCornerShape(14.dp)),
-    ) {
-        Box(Modifier.matchParentSize().pointerInteropFilter { true })
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            content = content,
-        )
-    }
-}
-
-@Composable
-private fun TopDivider() {
-    Box(Modifier.padding(horizontal = 5.dp).width(1.dp).height(24.dp).background(Line))
-}
-
-@Composable
-private fun TopTool(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit) {
-    Column(
-        modifier = Modifier.width(52.dp).height(46.dp).clip(RoundedCornerShape(10.dp))
-            .background(if (selected) Color(0x2BFF795F) else Color.Transparent)
-            .clickable(onClick = onClick).semantics { contentDescription = label },
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(19.dp), tint = if (selected) Accent else TextBright)
-        Text(label, color = if (selected) Accent else Muted, fontSize = 9.sp, lineHeight = 11.sp)
-    }
-}
-
-@Composable
-private fun RailIcon(icon: ImageVector, label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier.size(27.dp).clip(RoundedCornerShape(7.dp))
-            .background(if (selected) Color(0x3DFF795F) else Color.Transparent)
-            .clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp),
-            tint = if (!enabled) Color(0xFF5B6068) else if (selected) Accent else TextBright)
-    }
-}
-
-@Composable
-private fun RailSlider(label: String, display: String, value: Float, height: Dp, onChange: (Float) -> Unit) {
-    val currentOnChange by rememberUpdatedState(onChange)
-    val normalized = value.coerceIn(0f, 1f)
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-        Text(label, color = Muted, fontSize = 8.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp, lineHeight = 10.sp)
-        Text(display, color = TextBright, fontSize = 11.sp, fontWeight = FontWeight.Medium, lineHeight = 13.sp)
-        Canvas(
-            modifier = Modifier.width(44.dp).height(height)
-                .semantics {
-                    contentDescription = label
-                    progressBarRangeInfo = ProgressBarRangeInfo(normalized, 0f..1f)
-                    setProgress { next -> currentOnChange(next.coerceIn(0f, 1f)); true }
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures { position -> currentOnChange((1f - position.y / size.height).coerceIn(0f, 1f)) }
-                }
-                .pointerInput(Unit) {
-                    detectDragGestures { change, _ ->
-                        currentOnChange((1f - change.position.y / size.height).coerceIn(0f, 1f))
-                        change.consume()
-                    }
-                },
-        ) {
-            val trackW = 5.dp.toPx()
-            val top = 5.dp.toPx()
-            val bottom = size.height - top
-            val x = size.width / 2f
-            val thumbY = bottom - (bottom - top) * normalized
-            drawRoundRect(Color(0xFF434B55), topLeft = Offset(x - trackW / 2f, top),
-                size = androidx.compose.ui.geometry.Size(trackW, bottom - top), cornerRadius = CornerRadius(trackW))
-            drawRoundRect(Accent, topLeft = Offset(x - trackW / 2f, thumbY),
-                size = androidx.compose.ui.geometry.Size(trackW, bottom - thumbY), cornerRadius = CornerRadius(trackW))
-            drawCircle(TextBright, radius = 6.dp.toPx(), center = Offset(x, thumbY))
         }
     }
 }
@@ -617,34 +537,16 @@ private fun PanelTitle(title: String) {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun GlassColumn(modifier: Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Glass)
-            .border(1.dp, Line, RoundedCornerShape(14.dp)),
-    ) {
-        Box(Modifier.matchParentSize().pointerInteropFilter { true })
-        Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) { content() }
-    }
-}
-
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
 private fun Popover(modifier: Modifier, content: @Composable () -> Unit) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(HivePanelShape)
             .background(Glass)
-            .border(1.dp, Line, RoundedCornerShape(16.dp)),
+            .border(1.dp, Line, HivePanelShape),
     ) {
         Box(Modifier.matchParentSize().pointerInteropFilter { true })
         Column(
-            modifier = Modifier.padding(12.dp).verticalScroll(rememberScrollState()),
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) { content() }
     }
@@ -658,9 +560,9 @@ private fun StudioChip(label: String, selected: Boolean, onClick: () -> Unit) {
         fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (selected) Color(0x3DFF795F) else Color(0x0FFFFFFF))
-            .border(1.dp, if (selected) Color(0x99FF795F) else Color(0x14FFFFFF), RoundedCornerShape(9.dp))
+            .clip(HiveCellShape)
+            .background(if (selected) Color(0x38FFC857) else Color(0x12FFFFFF))
+            .border(1.dp, if (selected) Accent else Line, HiveCellShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 6.dp),
     )
@@ -719,7 +621,7 @@ private fun LayersEditor(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
-                .background(if (layer.selected) Color(0x28FF795F) else Color(0x0AFFFFFF))
+                .background(if (layer.selected) Color(0x28FFC857) else Color(0x0AFFFFFF))
                 .padding(horizontal = 8.dp, vertical = 7.dp),
         ) {
             Text(if (layer.visible) "●" else "○", color = if (layer.visible) Accent else Muted, modifier = Modifier.clickable {

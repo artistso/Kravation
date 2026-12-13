@@ -23,13 +23,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.artistso.kravation.ui.HiveCellShape
+import com.artistso.kravation.ui.HiveGold
+import com.artistso.kravation.ui.HiveMuted
+import com.artistso.kravation.ui.HiveLine
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val PanelAccent = Color(0xFFFF795F)
-private val PanelMuted = Color(0xFFA6AFBB)
-private val PanelLine = Color(0x26FFFFFF)
+private val PanelAccent = HiveGold
+private val PanelMuted = HiveMuted
+private val PanelLine = HiveLine
 
 @Composable
 internal fun GuidesPanel(
@@ -201,8 +205,8 @@ internal fun PerspectiveGuideOverlay(
     viewportTick: Int,
 ) {
     if (mode == DrawingGuideMode.Off || canvasWidth <= 0f || canvasHeight <= 0f) return
-    val guideColor = Color(0x66FF795F)
-    val vpColor = Color(0xCCFF795F)
+    val guideColor = Color(0x66FFC857)
+    val vpColor = Color(0xCCFFC857)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         // Touch viewportTick so Compose redraws when camera moves.
@@ -272,9 +276,9 @@ private fun FxChip(
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(HiveCellShape)
             .background(if (selected) PanelAccent else Color(0xFF252831))
-            .border(1.dp, if (selected) PanelAccent else PanelLine, RoundedCornerShape(10.dp))
+            .border(1.dp, if (selected) PanelAccent else PanelLine, HiveCellShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
