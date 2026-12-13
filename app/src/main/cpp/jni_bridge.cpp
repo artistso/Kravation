@@ -1,9 +1,12 @@
+#include "diag/diag_android.h"
+
 #include <jni.h>
 #include <android/asset_manager_jni.h>
-#include <android/log.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -18,8 +21,8 @@
 
 #include <unistd.h>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "KravationJNI", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "KravationJNI", __VA_ARGS__)
+#define LOGI(...) KLOG_I("KravationJNI", __VA_ARGS__)
+#define LOGE(...) KLOG_E("KravationJNI", __VA_ARGS__)
 
 namespace {
 
@@ -212,9 +215,76 @@ GlScissor scissorForPredicted(
     );
 }
 
+const char* rendererStatus(const ArtEngineContext& ctx) {
+    const bool glesReady = ctx.glesRenderer.isReady();
+    const bool compositorReady = ctx.vkCompositor.isReady();
+    if (ctx.vulkanReady && compositorReady && glesReady) {
+        return "Vulkan+GLES";
+    }
+    if (ctx.vulkanReady && compositorReady) {
+        return "Vulkan";
+    }
+    if (glesReady) {
+        return "GLES";
+    }
+    return "idle";
+}
+
+std::string formatEngineSnapshot(ArtEngineContext* ctx) {
+    char buf[1536];
+    if (ctx == nullptr) {
+        std::snprintf(buf, sizeof(buf), "renderer=destroyed\nvulkan=destroyed\n");
+        return std::string(buf);
+    }
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    const int history = ctx->document.packHistory();
+    const unsigned undoCount = static_cast<unsigned>(history & 0xFFFF);
+    const unsigned redoCount = static_cast<unsigned>((history >> 16) & 0xFFFF);
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "renderer=%s\n"
+        "vulkan=%s\n"
+        "gpu=%s\n"
+        "descriptorIndexing=%d\n"
+        "bindlessComposite=%d\n"
+        "foreignQueue=%d\n"
+        "gles=%s\n"
+        "compositor=%s\n"
+        "layers=%s\n"
+        "stroke=%s\n"
+        "canvas=%ux%u\n"
+        "undo=%u\n"
+        "redo=%u\n"
+        "committed=%u\n",
+        rendererStatus(*ctx),
+        ctx->vulkanReady ? "ready" : "unavailable",
+        ctx->vulkan.gpuName.c_str(),
+        ctx->vulkan.hasDescriptorIndexing ? 1 : 0,
+        ctx->vulkan.bindlessCompositeReady ? 1 : 0,
+        ctx->vulkan.hasForeignQueueFamily ? 1 : 0,
+        ctx->glesRenderer.isReady() ? "ready" : "idle",
+        ctx->vkCompositor.isReady() ? "ready" : "idle",
+        ctx->document.gpuReady() ? "ready" : "idle",
+        ctx->strokeOpen ? "open" : "idle",
+        ctx->committedCanvasSurface.width,
+        ctx->committedCanvasSurface.height,
+        undoCount,
+        redoCount,
+        undoCount
+    );
+    return std::string(buf);
+}
+
 } // namespace
 
 extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
+    // Construct the diagnostic ring before any stylus batch so push stays allocation-free.
+    kravation::diag::sharedDiagRing();
+    return JNI_VERSION_1_6;
+}
 
 JNIEXPORT jlong JNICALL
 Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCreateEngine(
@@ -252,6 +322,34 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeGetGpuStatus(
         return env->NewStringUTF("Vulkan Unavailable");
     }
     return env->NewStringUTF(ctx->vulkan.gpuName.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativePullDiagnostics(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    const std::string dump = kravation::diag::sharedDiagRing().formatDumpString();
+    return env->NewStringUTF(dump.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativePullEngineSnapshot(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    const std::string snapshot = formatEngineSnapshot(ctx);
+    return env->NewStringUTF(snapshot.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeClearDiagnostics(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    kravation::diag::sharedDiagRing().clear();
 }
 
 JNIEXPORT void JNICALL

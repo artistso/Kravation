@@ -64,6 +64,7 @@ private:
 public:
     bool ensureInitialized(AAssetManager* assetManager);
     bool isContextCurrent() const;
+    bool isReady() const { return stampProgram_ != 0; }
 
     // Real stamps accumulate coverage in SharedStrokeSurface. Master opacity is not applied here.
     void renderRealStampsToStrokeSurface(

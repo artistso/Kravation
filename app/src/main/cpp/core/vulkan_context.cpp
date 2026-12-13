@@ -1,13 +1,14 @@
 #include "core/vulkan_context.h"
 
-#include <android/log.h>
+#include "diag/diag_android.h"
+
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "VulkanContext", __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "VulkanContext", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "VulkanContext", __VA_ARGS__)
+#define LOGI(...) KLOG_I("VulkanContext", __VA_ARGS__)
+#define LOGW(...) KLOG_W("VulkanContext", __VA_ARGS__)
+#define LOGE(...) KLOG_E("VulkanContext", __VA_ARGS__)
 
 namespace {
 
