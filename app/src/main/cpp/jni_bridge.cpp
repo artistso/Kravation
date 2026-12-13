@@ -3,6 +3,7 @@
 #include <jni.h>
 #include <android/asset_manager_jni.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -18,6 +19,7 @@
 #include "interop/ahb_interop.h"
 #include "layers/layer_document.h"
 #include "layers/tile_types.h"
+#include "storage/document_serializer.h"
 
 #include <unistd.h>
 
@@ -81,13 +83,15 @@ struct ArtEngineContext {
             LOGE("Sparse layer document failed to initialize; strokes fall back to the full-canvas composite");
         }
 
+        const uint32_t canvasW = document.boundCanvasWidth() != 0 ? document.boundCanvasWidth() : logicalW;
+        const uint32_t canvasH = document.boundCanvasHeight() != 0 ? document.boundCanvasHeight() : logicalH;
         const bool resized = activeStrokeSurface.width != 0 &&
-            (activeStrokeSurface.width != logicalW || activeStrokeSurface.height != logicalH);
+            (activeStrokeSurface.width != canvasW || activeStrokeSurface.height != canvasH);
         const bool needsCreate = !hadCurrentContext || resized ||
             activeStrokeSurface.glFbo == 0 ||
             committedCanvasSurface.glTexture == 0 ||
-            activeStrokeSurface.width != logicalW ||
-            activeStrokeSurface.height != logicalH;
+            activeStrokeSurface.width != canvasW ||
+            activeStrokeSurface.height != canvasH;
 
         if (resized) {
             currentStrokeStamps.clear();
@@ -96,24 +100,24 @@ struct ArtEngineContext {
 
         if (needsCreate) {
             vkCompositor.invalidateCachedFramebuffers(vulkan.device);
-            if (!activeStrokeSurface.create(logicalW, logicalH, vulkan)) {
+            if (!activeStrokeSurface.create(canvasW, canvasH, vulkan)) {
                 return false;
             }
-            if (!committedCanvasSurface.create(logicalW, logicalH, vulkan)) {
+            if (!committedCanvasSurface.create(canvasW, canvasH, vulkan)) {
                 return false;
             }
             int clearFd = vkCompositor.clearCanvas(vulkan, committedCanvasSurface, -1);
             glesRenderer.waitOnVulkanFenceFd(clearFd);
-            if (resized) {
-                document.onCanvasResized(logicalW, logicalH);
-            } else {
-                document.onCanvasResized(logicalW, logicalH);
-                document.invalidateFlattened();
-            }
+            document.onCanvasResized(canvasW, canvasH);
+            document.invalidateFlattened();
+        }
+        if (document.needsRestore()) {
+            document.restorePending(vulkan);
+            document.invalidateFlattened();
         }
 
-        if (camera.canvasWidth != static_cast<float>(logicalW) ||
-            camera.canvasHeight != static_cast<float>(logicalH)) {
+        if (camera.canvasWidth != static_cast<float>(canvasW) ||
+            camera.canvasHeight != static_cast<float>(canvasH)) {
             float viewW = camera.viewWidth;
             float viewH = camera.viewHeight;
             if (viewW <= 1.5f || viewH <= 1.5f) {
@@ -125,11 +129,23 @@ struct ArtEngineContext {
                 camera.screenToCanvas.data(),
                 viewW,
                 viewH,
-                static_cast<float>(logicalW),
-                static_cast<float>(logicalH)
+                static_cast<float>(canvasW),
+                static_cast<float>(canvasH)
             );
         }
         return true;
+    }
+
+    uint32_t canvasWidthPx() const {
+        if (document.boundCanvasWidth() != 0) return document.boundCanvasWidth();
+        if (activeStrokeSurface.width != 0) return activeStrokeSurface.width;
+        return 1;
+    }
+
+    uint32_t canvasHeightPx() const {
+        if (document.boundCanvasHeight() != 0) return document.boundCanvasHeight();
+        if (activeStrokeSurface.height != 0) return activeStrokeSurface.height;
+        return 1;
     }
 
     void rememberRealStamps(const std::vector<BrushStampInstance>& batch) {
@@ -274,6 +290,37 @@ std::string formatEngineSnapshot(ArtEngineContext* ctx) {
         undoCount
     );
     return std::string(buf);
+}
+
+std::string jstringToUtf(JNIEnv* env, jstring value) {
+    if (value == nullptr) return {};
+    const char* chars = env->GetStringUTFChars(value, nullptr);
+    if (chars == nullptr) return {};
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
+float linearToSrgbChannel(float c) {
+    c = std::max(c, 0.f);
+    if (c <= 0.0031308f) return 12.92f * c;
+    return 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
+}
+
+int linearPremulToArgb(float r, float g, float b, float a) {
+    a = std::clamp(a, 0.f, 1.f);
+    if (a > 1e-5f) {
+        r /= a;
+        g /= a;
+        b /= a;
+    } else {
+        r = g = b = 0.f;
+    }
+    auto channel = [](float v) {
+        return static_cast<int>(std::lround(std::clamp(linearToSrgbChannel(v), 0.f, 1.f) * 255.f));
+    };
+    const int ai = static_cast<int>(std::lround(a * 255.f));
+    return (ai << 24) | (channel(r) << 16) | (channel(g) << 8) | channel(b);
 }
 
 } // namespace
@@ -551,19 +598,21 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
         );
     }
 
+    const uint32_t canvasW = ctx->canvasWidthPx();
+    const uint32_t canvasH = ctx->canvasHeightPx();
     float canvasOrtho[16];
     buildOrthoMatrix(
         canvasOrtho,
         0.0f,
-        static_cast<float>(logicalWidth),
+        static_cast<float>(canvasW),
         0.0f,
-        static_cast<float>(logicalHeight)
+        static_cast<float>(canvasH)
     );
     if (!ctx->stampScratch.empty()) {
         ctx->glesRenderer.renderRealStampsToStrokeSurface(
             ctx->activeStrokeSurface.glFbo,
-            static_cast<uint32_t>(logicalWidth),
-            static_cast<uint32_t>(logicalHeight),
+            canvasW,
+            canvasH,
             canvasOrtho,
             style.color,
             style.grainContrast,
@@ -592,8 +641,8 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
     );
     ctx->glesRenderer.presentActiveStrokeToFrontBuffer(
         ctx->activeStrokeSurface.glTexture,
-        static_cast<uint32_t>(logicalWidth),
-        static_cast<uint32_t>(logicalHeight),
+        canvasW,
+        canvasH,
         static_cast<GLuint>(targetFboId),
         static_cast<uint32_t>(bufferWidth),
         static_cast<uint32_t>(bufferHeight),
@@ -653,18 +702,20 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
         ctx->stampScratch.clear();
         ctx->spline.finishStroke(style.preset, ctx->stampScratch);
         if (!ctx->stampScratch.empty()) {
+            const uint32_t canvasW = ctx->canvasWidthPx();
+            const uint32_t canvasH = ctx->canvasHeightPx();
             float canvasOrtho[16];
             buildOrthoMatrix(
                 canvasOrtho,
                 0.0f,
-                static_cast<float>(logicalWidth),
+                static_cast<float>(canvasW),
                 0.0f,
-                static_cast<float>(logicalHeight)
+                static_cast<float>(canvasH)
             );
             ctx->glesRenderer.renderRealStampsToStrokeSurface(
                 ctx->activeStrokeSurface.glFbo,
-                static_cast<uint32_t>(logicalWidth),
-                static_cast<uint32_t>(logicalHeight),
+                canvasW,
+                canvasH,
                 canvasOrtho,
                 style.color,
                 style.grainContrast,
@@ -752,8 +803,8 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
 
     ctx->glesRenderer.renderCommittedCanvasToTarget(
         ctx->committedCanvasSurface.glTexture,
-        static_cast<uint32_t>(logicalWidth),
-        static_cast<uint32_t>(logicalHeight),
+        ctx->canvasWidthPx(),
+        ctx->canvasHeightPx(),
         static_cast<GLuint>(targetFboId),
         static_cast<uint32_t>(bufferWidth),
         static_cast<uint32_t>(bufferHeight),
@@ -1026,6 +1077,238 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetLayerBlendMode(
     if (!ctx) return;
     std::lock_guard<std::mutex> lock(ctx->mutex);
     ctx->document.setBlendMode(static_cast<uint32_t>(layerId), static_cast<uint32_t>(mode));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeBindProject(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring path
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || path == nullptr) return JNI_FALSE;
+    const std::string directory = jstringToUtf(env, path);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.bindProject(directory) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeFlushPendingSaves(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jbyteArray thumbnail
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return JNI_FALSE;
+    std::vector<uint8_t> webp;
+    if (thumbnail != nullptr) {
+        const jsize n = env->GetArrayLength(thumbnail);
+        if (n > 0) {
+            webp.resize(static_cast<size_t>(n));
+            env->GetByteArrayRegion(thumbnail, 0, n, reinterpret_cast<jbyte*>(webp.data()));
+        }
+    }
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->document.flushPendingSaves(webp.empty() ? nullptr : webp.data(), webp.size());
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeRetireDocument(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jbyteArray thumbnail
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return;
+    std::vector<uint8_t> webp;
+    if (thumbnail != nullptr) {
+        const jsize n = env->GetArrayLength(thumbnail);
+        if (n > 0) {
+            webp.resize(static_cast<size_t>(n));
+            env->GetByteArrayRegion(thumbnail, 0, n, reinterpret_cast<jbyte*>(webp.data()));
+        }
+    }
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->document.retireDocument(webp.empty() ? nullptr : webp.data(), webp.size());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeManifestJson(
+    JNIEnv* env, jobject /*thiz*/, jlong handle
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    std::string json;
+    if (ctx != nullptr) {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        json = ctx->document.manifestJson();
+    }
+    return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportArtdoc(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring dest
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || dest == nullptr) return JNI_FALSE;
+    const std::string path = jstringToUtf(env, dest);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.exportArtdoc(path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportPng(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring dest
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || dest == nullptr) return JNI_FALSE;
+    const std::string path = jstringToUtf(env, dest);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.exportPng(path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportDirectory(
+    JNIEnv* env, jobject /*thiz*/, jlong /*handle*/, jstring directory, jstring dest
+) {
+    if (directory == nullptr || dest == nullptr) return JNI_FALSE;
+    const std::string dir = jstringToUtf(env, directory);
+    const std::string path = jstringToUtf(env, dest);
+    return DocumentSerializer::exportDirectory(dir, path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportArtdoc(
+    JNIEnv* env, jobject /*thiz*/, jlong /*handle*/, jstring zipPath, jstring destDir
+) {
+    if (zipPath == nullptr || destDir == nullptr) return JNI_FALSE;
+    return DocumentSerializer::importZip(jstringToUtf(env, zipPath), jstringToUtf(env, destDir)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportRgba(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong /*handle*/,
+    jstring directory,
+    jint width,
+    jint height,
+    jfloat dpi,
+    jstring profile,
+    jstring title,
+    jstring background,
+    jint maxLayers,
+    jbyteArray pixels
+) {
+    if (directory == nullptr || pixels == nullptr || width <= 0 || height <= 0) return JNI_FALSE;
+    const jsize count = env->GetArrayLength(pixels);
+    const jsize need = width * height * 4;
+    if (count < need) return JNI_FALSE;
+    std::vector<uint8_t> rgba(static_cast<size_t>(need));
+    env->GetByteArrayRegion(pixels, 0, need, reinterpret_cast<jbyte*>(rgba.data()));
+    DocumentManifest meta;
+    meta.title = jstringToUtf(env, title);
+    if (meta.title.empty()) meta.title = "Imported";
+    meta.dpi = dpi > 1.f ? dpi : 144.f;
+    meta.colorProfile = jstringToUtf(env, profile);
+    if (meta.colorProfile.empty()) meta.colorProfile = "SRGB";
+    meta.backgroundColor = jstringToUtf(env, background);
+    if (meta.backgroundColor.empty()) meta.backgroundColor = "#F0EDEA";
+    meta.maxLayers = static_cast<uint32_t>(std::max(1, static_cast<int>(maxLayers)));
+    meta.width = static_cast<uint32_t>(width);
+    meta.height = static_cast<uint32_t>(height);
+    return DocumentSerializer::importRgba8888(
+        jstringToUtf(env, directory),
+        meta,
+        rgba.data(),
+        width,
+        height
+    ) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeRenderPreview(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jint edge
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || edge <= 0 || edge > 1024) return nullptr;
+    std::vector<uint8_t> rgba;
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        ctx->document.flushPendingSaves(nullptr, 0);
+        rgba = ctx->document.renderPreviewRgba(edge);
+    }
+    if (rgba.size() != static_cast<size_t>(edge) * static_cast<size_t>(edge) * 4u) {
+        return nullptr;
+    }
+    const jsize count = edge * edge;
+    jintArray out = env->NewIntArray(count);
+    if (out == nullptr) return nullptr;
+    std::vector<jint> argb(static_cast<size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        const uint8_t r = rgba[static_cast<size_t>(i) * 4u];
+        const uint8_t g = rgba[static_cast<size_t>(i) * 4u + 1u];
+        const uint8_t b = rgba[static_cast<size_t>(i) * 4u + 2u];
+        const uint8_t a = rgba[static_cast<size_t>(i) * 4u + 3u];
+        argb[static_cast<size_t>(i)] = (static_cast<jint>(a) << 24) |
+            (static_cast<jint>(r) << 16) |
+            (static_cast<jint>(g) << 8) |
+            static_cast<jint>(b);
+    }
+    env->SetIntArrayRegion(out, 0, count, argb.data());
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSampleColor(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jfloat x, jfloat y
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return 0;
+    float r = 0.f;
+    float g = 0.f;
+    float b = 0.f;
+    float a = 1.f;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (!ctx->document.sampleLinear(x, y, r, g, b, a)) return 0;
+    return linearPremulToArgb(r, g, b, a);
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetErasing(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jboolean erasing
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->document.setErasing(erasing == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetTitle(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring title
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || title == nullptr) return JNI_FALSE;
+    const std::string text = jstringToUtf(env, title);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.setTitle(text) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeRenameLayer(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jint layerId, jstring name
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || name == nullptr) return JNI_FALSE;
+    const std::string text = jstringToUtf(env, name);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.renameLayer(static_cast<uint32_t>(layerId), text) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDuplicateLayer(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jint layerId
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return 0;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return static_cast<jint>(ctx->document.duplicateLayer(ctx->vulkan, static_cast<uint32_t>(layerId)));
 }
 
 } // extern "C"

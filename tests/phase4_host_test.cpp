@@ -1,0 +1,235 @@
+#include "layers/tile_types.h"
+#include "layers/undo_manager.h"
+#include "storage/document_serializer.h"
+
+#include <miniz.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int gFailures = 0;
+
+void expect(bool cond, const char* message) {
+    if (!cond) {
+        std::cerr << "FAIL: " << message << "\n";
+        ++gFailures;
+    }
+}
+
+std::vector<uint8_t> solidTile(float r, float g, float b, float a) {
+    std::vector<uint8_t> raw(TILE_BYTE_SIZE, 0);
+    const uint16_t px[4] = {floatToHalf(r), floatToHalf(g), floatToHalf(b), floatToHalf(a)};
+    for (size_t i = 0; i < TILE_BYTE_SIZE; i += 8) {
+        std::memcpy(raw.data() + i, px, sizeof(px));
+    }
+    return raw;
+}
+
+void testHalfRoundTrip() {
+    expect(floatToHalf(0.f) == 0, "zero half is zero");
+    expect(floatToHalf(1.f) == 0x3c00, "one encodes to the binary16 bias");
+    expect(std::fabs(halfToFloat(floatToHalf(0.87f)) - 0.87f) < 0.001f, "paper red survives binary16");
+}
+
+void testManifestRoundTrip() {
+    DocumentManifest manifest;
+    manifest.title = "Night \"Study\"";
+    manifest.lastModifiedMs = 1700000000000LL;
+    manifest.width = 2048;
+    manifest.height = 1024;
+    manifest.dpi = 300.f;
+    manifest.colorProfile = "DISPLAY_P3";
+    manifest.backgroundColor = "#F0EDEA";
+    manifest.maxLayers = 12;
+    LayerRecord layer;
+    layer.id = 3;
+    layer.name = "Ink";
+    layer.opacity = 0.5f;
+    layer.blendMode = BlendMode::Multiply;
+    layer.visible = false;
+    layer.alphaLock = true;
+    layer.clippingMask = true;
+    layer.maskLayerId = 9;
+    layer.activeTiles.push_back({1, 2});
+    layer.activeTiles.push_back({0, 0});
+    manifest.layers.push_back(layer);
+
+    const std::string json = writeManifestJson(manifest);
+    expect(json.find("\"formatVersion\": 1") != std::string::npos, "format version is written");
+    expect(json.find("Night \\\"Study\\\"") != std::string::npos, "titles are escaped");
+    DocumentManifest parsed;
+    expect(parseManifestJson(json, parsed), "manifest json parses");
+    expect(parsed.title == manifest.title, "title round-trips");
+    expect(parsed.width == 2048 && parsed.height == 1024, "canvas size round-trips");
+    expect(std::fabs(parsed.dpi - 300.f) < 0.01f, "dpi round-trips");
+    expect(parsed.colorProfile == "DISPLAY_P3", "color profile round-trips");
+    expect(parsed.backgroundColor == "#F0EDEA", "background round-trips");
+    expect(parsed.tileSize == 256, "tile size stays 256");
+    expect(parsed.maxLayers == 12, "max layers round-trips");
+    expect(parsed.layers.size() == 1, "one layer round-trips");
+    expect(parsed.layers[0].id == 3, "layer id round-trips");
+    expect(parsed.layers[0].name == "Ink", "layer name round-trips");
+    expect(std::fabs(parsed.layers[0].opacity - 0.5f) < 0.0001f, "opacity round-trips");
+    expect(parsed.layers[0].blendMode == BlendMode::Multiply, "blend mode round-trips");
+    expect(!parsed.layers[0].visible && parsed.layers[0].alphaLock && parsed.layers[0].clippingMask, "layer flags round-trip");
+    expect(parsed.layers[0].maskLayerId == 9, "mask id round-trips");
+    expect(parsed.layers[0].activeTiles.size() == 2, "active tiles round-trip");
+    expect(!parseManifestJson("{", parsed), "truncated json is rejected");
+}
+
+void testJournalZipAndRecovery() {
+    const fs::path root = fs::temp_directory_path() / "kravation-phase4-journal";
+    const fs::path imported = fs::temp_directory_path() / "kravation-phase4-import";
+    const fs::path zip = fs::temp_directory_path() / "kravation-phase4.artdoc";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::remove_all(imported, ec);
+    fs::remove(zip, ec);
+
+    DocumentManifest manifest;
+    manifest.title = "Field Notes";
+    manifest.width = 256;
+    manifest.height = 256;
+    manifest.dpi = 144.f;
+    manifest.colorProfile = "SRGB";
+    manifest.backgroundColor = "#F0EDEA";
+    LayerRecord layer;
+    layer.id = 1;
+    layer.name = "Layer 1";
+    manifest.layers.push_back(layer);
+
+    DocumentSerializer store;
+    expect(store.create(root.string(), manifest), "create writes a project directory");
+    const auto raw = solidTile(1.f, 0.f, 0.f, 1.f);
+    std::vector<char> lz4 = UndoRedoManager::compressTileRaw(raw.data());
+    expect(!lz4.empty(), "fixture tile compresses");
+    store.putTileLz4(1, 0, 0, lz4);
+    const char webp[] = "RIFFfakewebp";
+    store.setThumbnail(reinterpret_cast<const uint8_t*>(webp), sizeof(webp) - 1);
+    store.flush();
+
+    expect(fs::is_regular_file(root / "tiles" / "L1_0_0.lz4"), "flushed tile is on disk");
+    expect(fs::is_regular_file(root / "manifest.json"), "manifest is on disk");
+    expect(fs::is_regular_file(root / "thumbnail.webp"), "thumbnail is on disk");
+    bool leftoverTmp = false;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (entry.path().extension() == ".tmp") leftoverTmp = true;
+    }
+    expect(!leftoverTmp, "atomic writes leave no tmp files");
+
+    std::vector<char> readBack;
+    expect(store.readTileLz4(1, 0, 0, readBack), "open store reads the tile");
+    expect(readBack == lz4, "saved bytes are the original LZ4 blob");
+
+    const fs::path orphan = root / "tiles" / "L1_1_0.lz4";
+    {
+        FILE* file = std::fopen(orphan.string().c_str(), "wb");
+        expect(file != nullptr, "orphan tile can be planted");
+        if (file != nullptr) {
+            std::fwrite(lz4.data(), 1, lz4.size(), file);
+            std::fclose(file);
+        }
+    }
+    const fs::path tmp = root / "manifest.json.tmp";
+    {
+        FILE* file = std::fopen(tmp.string().c_str(), "wb");
+        if (file != nullptr) {
+            std::fputs("partial", file);
+            std::fclose(file);
+        }
+    }
+    store.close();
+
+    DocumentSerializer reopened;
+    expect(reopened.open(root.string()), "reopen purges tmp and loads the journal");
+    expect(!fs::exists(tmp), "orphaned tmp is removed before the manifest is parsed");
+    DocumentManifest loaded = reopened.manifest();
+    expect(loaded.layers.size() == 1, "reopened document keeps its layer");
+    bool sawOrphan = false;
+    for (const TileCoord& coord : loaded.layers[0].activeTiles) {
+        if (coord.tx == 1 && coord.ty == 0) sawOrphan = true;
+    }
+    expect(sawOrphan, "an orphan tile file is merged into the manifest");
+    expect(reopened.exportZip(zip.string()), "zip export writes an artdoc");
+    reopened.close();
+
+    expect(DocumentSerializer::importZip(zip.string(), imported.string()), "zip import restores a project");
+    DocumentSerializer importedStore;
+    expect(importedStore.open(imported.string()), "imported project opens");
+    std::vector<char> importedTile;
+    expect(importedStore.readTileLz4(1, 0, 0, importedTile), "imported tile is present");
+    expect(importedTile == lz4, "store-mode zip keeps the LZ4 bytes identical");
+    expect(importedStore.manifest().title == "Field Notes", "imported title matches");
+    importedStore.close();
+
+    const fs::path hostile = fs::temp_directory_path() / "kravation-phase4-hostile.artdoc";
+    const fs::path hostileDest = fs::temp_directory_path() / "kravation-phase4-hostile";
+    fs::remove(hostile, ec);
+    fs::remove_all(hostileDest, ec);
+    mz_zip_archive zipWriter;
+    mz_zip_zero_struct(&zipWriter);
+    expect(mz_zip_writer_init_file(&zipWriter, hostile.string().c_str(), 0) == MZ_TRUE, "hostile zip can be created");
+    const char payload[] = "nope";
+    mz_zip_writer_add_mem(&zipWriter, "../manifest.json", payload, sizeof(payload), MZ_DEFAULT_LEVEL);
+    mz_zip_writer_finalize_archive(&zipWriter);
+    mz_zip_writer_end(&zipWriter);
+    expect(!DocumentSerializer::importZip(hostile.string(), hostileDest.string()), "zip slip paths are rejected");
+
+    fs::remove_all(root, ec);
+    fs::remove_all(imported, ec);
+    fs::remove_all(hostileDest, ec);
+    fs::remove(zip, ec);
+    fs::remove(hostile, ec);
+}
+
+void testPreviewAndImageImport() {
+    const fs::path root = fs::temp_directory_path() / "kravation-phase4-preview";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    DocumentManifest meta;
+    meta.title = "Swatch";
+    meta.width = 2;
+    meta.height = 2;
+    meta.dpi = 72.f;
+    meta.colorProfile = "SRGB";
+    meta.backgroundColor = "#000000";
+    const uint8_t rgba[] = {
+        255, 0, 0, 255,  0, 255, 0, 255,
+        0, 0, 255, 255,  255, 255, 255, 128,
+    };
+    expect(DocumentSerializer::importRgba8888(root.string(), meta, rgba, 2, 2), "rgba import writes tiles");
+    DocumentSerializer store;
+    expect(store.open(root.string()), "imported image project opens");
+    float r = 0, g = 0, b = 0, a = 0;
+    expect(store.sampleLinear(0.2f, 0.2f, r, g, b, a), "sample hits the canvas");
+    expect(a > 0.95f && r > 0.9f && g < 0.05f && b < 0.05f, "imported red stays linear and premultiplied");
+    std::vector<uint8_t> preview = store.renderRgba(64);
+    expect(preview.size() == 64u * 64u * 4u, "preview is a square RGBA buffer");
+    expect(preview[0] == 255 && preview[1] == 0 && preview[2] == 0 && preview[3] == 255,
+           "preview samples the imported red pixel");
+    store.close();
+    fs::remove_all(root, ec);
+}
+
+} // namespace
+
+int main() {
+    testHalfRoundTrip();
+    testManifestRoundTrip();
+    testJournalZipAndRecovery();
+    testPreviewAndImageImport();
+    if (gFailures != 0) {
+        std::cerr << gFailures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "phase4 host tests passed\n";
+    return 0;
+}

@@ -306,6 +306,94 @@ class NativeRendererBridge(assetManager: AssetManager) {
         if (h != 0L) nativeSetLayerBlendMode(h, id, mode)
     }
 
+    fun bindProject(directory: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeBindProject(h, directory)
+    }
+
+    fun flushPendingSaves(thumbnailWebp: ByteArray?): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeFlushPendingSaves(h, thumbnailWebp)
+    }
+
+    fun retireDocument(thumbnailWebp: ByteArray?) {
+        val h = nativeHandle
+        if (h != 0L) nativeRetireDocument(h, thumbnailWebp)
+    }
+
+    fun manifestJson(): String {
+        val h = nativeHandle
+        return if (h != 0L) nativeManifestJson(h) else ""
+    }
+
+    fun exportArtdoc(destPath: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeExportArtdoc(h, destPath)
+    }
+
+    fun exportPng(destPath: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeExportPng(h, destPath)
+    }
+
+    fun exportDirectory(directory: String, destPath: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeExportDirectory(h, directory, destPath)
+    }
+
+    fun importArtdoc(zipPath: String, destDirectory: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeImportArtdoc(h, zipPath, destDirectory)
+    }
+
+    fun importRgba(
+        directory: String,
+        width: Int,
+        height: Int,
+        dpi: Float,
+        colorProfile: String,
+        title: String,
+        backgroundColor: String,
+        maxLayers: Int,
+        rgba: ByteArray,
+    ): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeImportRgba(
+            h, directory, width, height, dpi, colorProfile, title, backgroundColor, maxLayers, rgba
+        )
+    }
+
+    fun renderPreview(edge: Int): IntArray? {
+        val h = nativeHandle
+        if (h == 0L) return null
+        return nativeRenderPreview(h, edge)
+    }
+
+    fun sampleCanvas(x: Float, y: Float): Int {
+        val h = nativeHandle
+        return if (h != 0L) nativeSampleColor(h, x, y) else 0
+    }
+
+    fun setErasing(erasing: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetErasing(h, erasing)
+    }
+
+    fun setDocumentTitle(title: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeSetTitle(h, title)
+    }
+
+    fun renameLayer(id: Int, name: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeRenameLayer(h, id, name)
+    }
+
+    fun duplicateLayer(id: Int): Int {
+        val h = nativeHandle
+        return if (h != 0L) nativeDuplicateLayer(h, id) else 0
+    }
+
     fun releaseEngine() {
         val h = nativeHandle
         if (h != 0L) {
@@ -387,4 +475,30 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeSetLayerClipping(handle: Long, layerId: Int, clipping: Boolean)
     private external fun nativeSetLayerOpacity(handle: Long, layerId: Int, opacity: Float)
     private external fun nativeSetLayerBlendMode(handle: Long, layerId: Int, mode: Int)
+    private external fun nativeBindProject(handle: Long, directory: String): Boolean
+    private external fun nativeFlushPendingSaves(handle: Long, thumbnailWebp: ByteArray?): Boolean
+    private external fun nativeRetireDocument(handle: Long, thumbnailWebp: ByteArray?)
+    private external fun nativeManifestJson(handle: Long): String
+    private external fun nativeExportArtdoc(handle: Long, destPath: String): Boolean
+    private external fun nativeExportPng(handle: Long, destPath: String): Boolean
+    private external fun nativeExportDirectory(handle: Long, directory: String, destPath: String): Boolean
+    private external fun nativeImportArtdoc(handle: Long, zipPath: String, destDirectory: String): Boolean
+    private external fun nativeImportRgba(
+        handle: Long,
+        directory: String,
+        width: Int,
+        height: Int,
+        dpi: Float,
+        colorProfile: String,
+        title: String,
+        backgroundColor: String,
+        maxLayers: Int,
+        rgba: ByteArray,
+    ): Boolean
+    private external fun nativeRenderPreview(handle: Long, edge: Int): IntArray?
+    private external fun nativeSampleColor(handle: Long, x: Float, y: Float): Int
+    private external fun nativeSetErasing(handle: Long, erasing: Boolean)
+    private external fun nativeSetTitle(handle: Long, title: String): Boolean
+    private external fun nativeRenameLayer(handle: Long, layerId: Int, name: String): Boolean
+    private external fun nativeDuplicateLayer(handle: Long, layerId: Int): Int
 }

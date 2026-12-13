@@ -14,13 +14,19 @@ add_library(artengine_native SHARED
     gles/gles_stroke_renderer.cpp
     layers/vulkan_tile_pool.cpp
     layers/layer_document.cpp
+    storage/document_serializer.cpp
     third_party/lz4/lz4.c
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz_tdef.c
+    third_party/miniz/miniz_tinfl.c
+    third_party/miniz/miniz_zip.c
     jni_bridge.cpp
 )
 
 target_include_directories(artengine_native PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz
 )
 
 target_link_libraries(artengine_native PRIVATE

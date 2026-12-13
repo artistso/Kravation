@@ -224,10 +224,30 @@ public:
         return true;
     }
 
+    bool copyBySerial(uint64_t serial, StrokeUndoCommand& out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        StrokeUndoCommand* cmd = findSerialLocked(serial);
+        if (cmd == nullptr) {
+            return false;
+        }
+        out = *cmd;
+        return true;
+    }
+
+    void markReady(uint64_t serial) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        StrokeUndoCommand* cmd = findSerialLocked(serial);
+        if (cmd != nullptr) {
+            cmd->ready = true;
+            cmd->reservedBytes = 0;
+        }
+        cv_.notify_all();
+    }
+
     bool compressCommand(uint64_t serial) {
         std::lock_guard<std::mutex> lock(mutex_);
         StrokeUndoCommand* cmd = findSerialLocked(serial);
-        if (cmd == nullptr || !cmd->ready) {
+        if (cmd == nullptr) {
             return false;
         }
         size_t oldFootprint = cmd->memoryFootprint();
