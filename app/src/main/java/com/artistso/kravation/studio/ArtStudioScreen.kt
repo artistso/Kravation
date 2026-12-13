@@ -522,7 +522,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.debugOpen) {
-            DebugOverlay(nativeBridge = nativeBridge, modifier = Modifier.align(Alignment.BottomStart))
+            DebugOverlay(nativeBridge = nativeBridge, onClose = { ui = ui.copy(debugOpen = false) }, modifier = Modifier.align(Alignment.BottomStart))
         }
     }
 }

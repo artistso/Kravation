@@ -44,6 +44,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun DebugOverlay(
     nativeBridge: NativeRendererBridge,
+    onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -96,12 +97,15 @@ fun DebugOverlay(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "Diagnostics",
-                color = Color(0xFFE8EEF8),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    text = "Diagnostics",
+                    color = Color(0xFFE8EEF8),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FilterChip(label = "Close", selected = false, onClick = onClose)
+            }
             Text(
                 text = summaryText(header, engineSnapshot),
                 color = Color(0xFFB7C3D6),
