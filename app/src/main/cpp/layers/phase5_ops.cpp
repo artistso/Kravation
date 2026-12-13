@@ -209,7 +209,6 @@ void LayerDocument::destroyPhase5() {
     maskStagingCapacity_ = 0;
     destroyImage(selectionTile_);
     destroyImage(selectionOne_);
-    destroyImage(selectionNone_);
     destroyImage(transparentOne_);
     destroyImage(holdTile_);
     adjustReady_ = false;
@@ -224,7 +223,6 @@ bool LayerDocument::createPhase5Pipelines(AAssetManager* assets) {
     const VkImageUsageFlags storage = sampled | VK_IMAGE_USAGE_STORAGE_BIT;
     if (!createFormatted(selectionTile_, VK_FORMAT_R8_UNORM, TILE_SIZE, TILE_SIZE, sampled) ||
         !createFormatted(selectionOne_, VK_FORMAT_R8_UNORM, 1, 1, sampled) ||
-        !createFormatted(selectionNone_, VK_FORMAT_R8_UNORM, TILE_SIZE, TILE_SIZE, sampled) ||
         !createFormatted(transparentOne_, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, storage) ||
         !createFormatted(holdTile_, VK_FORMAT_R16G16B16A16_SFLOAT, TILE_SIZE, TILE_SIZE, storage)) {
         return false;
@@ -297,7 +295,6 @@ bool LayerDocument::createPhase5Pipelines(AAssetManager* assets) {
     };
     clearImage(selectionOne_, 1.f, 1.f, 1.f, 1.f);
     clearImage(selectionTile_, 0.f, 0.f, 0.f, 1.f);
-    clearImage(selectionNone_, 0.f, 0.f, 0.f, 1.f);
     clearImage(transparentOne_, 0.f, 0.f, 0.f, 0.f);
     clearImage(holdTile_, 0.f, 0.f, 0.f, 0.f);
     if (vkEndCommandBuffer(cmd_) != VK_SUCCESS || !submitAndWait(*vk_)) return false;
@@ -377,12 +374,7 @@ VkImageView LayerDocument::selectionViewFor(VkCommandBuffer cmd, TileCoord coord
     }
     const size_t bytes = static_cast<size_t>(TILE_SIZE) * TILE_SIZE;
     const uint8_t* src = strokeSelection_->tileData(coord);
-    // A missing sparse mask tile is unselected. Leaving the mask disabled would
-    // bind the white fallback and let the shader rewrite the whole tile.
-    if (src == nullptr || maskCursor_ + bytes > maskStagingCapacity_) {
-        useSelection = 1;
-        return selectionNone_.view;
-    }
+    if (src == nullptr || maskCursor_ + bytes > maskStagingCapacity_) return selectionOne_.view;
     std::memcpy(maskStaging_ + maskCursor_, src, bytes);
     transition(cmd, selectionTile_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
