@@ -11,6 +11,39 @@ import java.util.Locale
 
 class Phase4StorageTest {
     @Test
+    fun manifestReplacementPreservesExistingOnFailure() {
+        val root = kotlin.io.path.createTempDirectory("gallery-manifest").toFile()
+        try {
+            val dir = File(root, "project").apply { mkdirs() }
+            val manifest = File(dir, "manifest.json")
+            manifest.writeText("old")
+            assertTrue(writeGalleryManifest(dir, "new"))
+            assertEquals("new", manifest.readText())
+            // A directory at the temporary path forces the write to fail.
+            File(dir, "manifest.json.tmp").mkdir()
+            assertFalse(writeGalleryManifest(dir, "lost"))
+            assertEquals("new", manifest.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cleanupKeepsAnimationRecoveryFiles() {
+        val root = kotlin.io.path.createTempDirectory("gallery-recovery").toFile()
+        try {
+            val animation = File(root, "animation").apply { mkdirs() }
+            val recovery = File(animation, "pending.tmp").apply { writeText("cel") }
+            val paintingTemp = File(root, "manifest.json.tmp").apply { writeText("old") }
+            cleanupPaintingTemps(root)
+            assertTrue(recovery.exists())
+            assertFalse(paintingTemp.exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun ramBudgetFor4GiB() {
         val total = 4L shl 30
         assertEquals(1_503_238_553L, CanvasBudgetCalculator.tileBudgetBytes(total))

@@ -1,3 +1,4 @@
+#include "animation/cel_store.h"
 #include "layers/tile_types.h"
 #include "layers/undo_manager.h"
 #include "storage/document_serializer.h"
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <fstream>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -210,6 +212,92 @@ void testJournalZipAndRecovery() {
     fs::remove(hostile, ec);
 }
 
+void testAnimationArchive() {
+    char dir[] = "/tmp/kravation-archive-XXXXXX";
+    expect(mkdtemp(dir) != nullptr, "archive fixture directory exists");
+    fs::path base(dir), root = base / "source", dest = base / "restored", zip = base / "archive.artdoc";
+    DocumentManifest manifest;
+    manifest.width = 256; manifest.height = 256; manifest.title = "Animation archive";
+    LayerRecord layer; layer.id = 1; layer.name = "Paint"; manifest.layers.push_back(layer);
+    DocumentSerializer painter;
+    expect(painter.create(root.string(), manifest), "animation archive painting fixture created");
+    painter.close();
+    const auto raw = solidTile(.2f, .4f, .6f, 1.f);
+    const auto compressed = UndoRedoManager::compressTileRaw(raw.data());
+    const std::vector<uint8_t> blob(compressed.begin(), compressed.end());
+    expect(animation::putCelBlob(root, 7, blob), "archive cel blob written");
+    expect(animation::putCelBlob(root, 8, blob), "unreferenced recovery blob written");
+    animation::ProjectIndex p; p.width = 256; p.height = 256; p.settings = {60, 24, 1};
+    p.cels = {{42, {{0, 0, 7, static_cast<uint32_t>(blob.size()), animation::animationCrc32(blob.data(), blob.size())}}}};
+    p.tracks = {{3, "Ink", {{0, 8, 42}, {12, 20, 42}}}};
+    expect(animation::commitCelProject(root, p) == animation::CommitResult::Committed, "archive fixture committed");
+    expect(!DocumentSerializer::exportDirectory(root.string(), (root / "manifest.json").string()), "export cannot overwrite source manifest");
+    expect(DocumentSerializer::exportDirectory(root.string(), zip.string()), "export includes valid animation");
+    expect(DocumentSerializer::importZip(zip.string(), dest.string()), "animation archive imports");
+    animation::ProjectIndex restored;
+    expect(animation::loadCelProject(dest, restored), "restored cel index and blobs validate");
+    expect(restored.tracks.size() == 1 && restored.tracks[0].exposures.size() == 2 &&
+        restored.tracks[0].exposures[1].start == 12, "cel timing round trips");
+    expect(fs::exists(dest / "animation/blobs/8.lz4"), "unreferenced recovery blob is preserved");
+    std::vector<uint8_t> restoredBlob;
+    expect(animation::detail::readBounded(dest / "animation/blobs/7.lz4", animation::kMaxCelBlobBytes, restoredBlob) && restoredBlob == blob,
+        "cel tile bytes round trip exactly");
+    { std::ofstream f(dest / "animation/recovery.tmp"); f << "recovery"; }
+    DocumentSerializer reopened;
+    expect(reopened.open(dest.string()), "painting serializer can reopen alongside animation");
+    reopened.close();
+    expect(fs::exists(dest / "animation/recovery.tmp"), "painting cleanup retains animation recovery files");
+    expect(animation::loadCelProject(dest, restored), "painting reopen retains animation");
+    std::error_code ec;
+    fs::remove_all(dest, ec);
+
+    // Unknown animation extensions could contain future/recovery data.
+    { std::ofstream f(root / "animation/future.bin"); f << "do not discard"; }
+    expect(!DocumentSerializer::exportDirectory(root.string(), zip.string()), "unknown animation content blocks export");
+    fs::remove(root / "animation/future.bin", ec);
+    expect(DocumentSerializer::importZip(zip.string(), dest.string()), "failed export preserves previous archive");
+    fs::remove_all(dest, ec);
+    { std::ofstream f(root / "animation/blobs/7.lz4", std::ios::binary | std::ios::trunc); f << "bad"; }
+    expect(!DocumentSerializer::exportDirectory(root.string(), zip.string()), "corrupt referenced blob blocks export");
+
+    // Malformed archives are rejected before project publication.
+    const auto hostile = base / "hostile.artdoc";
+    const auto makeArchive = [&](const std::vector<std::pair<std::string, std::string>>& entries) {
+        mz_zip_archive writer; mz_zip_zero_struct(&writer);
+        expect(mz_zip_writer_init_file(&writer, hostile.c_str(), 0) == MZ_TRUE, "hostile archive created");
+        for (const auto& entry : entries)
+            expect(mz_zip_writer_add_mem(&writer, entry.first.c_str(), entry.second.data(), entry.second.size(), MZ_DEFAULT_LEVEL) == MZ_TRUE, "hostile entry added");
+        expect(mz_zip_writer_finalize_archive(&writer) == MZ_TRUE, "hostile archive finalized");
+        mz_zip_writer_end(&writer);
+    };
+    const auto json = writeManifestJson(manifest);
+    makeArchive({{"manifest.json", json}});
+    expect(DocumentSerializer::importZip(hostile.string(), dest.string()), "legacy ordinary zip imports");
+    fs::remove_all(dest, ec);
+    makeArchive({{"manifest.json", json}, {"tiles/L999999999999999999999999_0_0.lz4", "bad"}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "overflow tile name rejected");
+    makeArchive({{"manifest.json", json}, {"manifest.json", json}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "duplicate archive entries rejected");
+    std::vector<uint8_t> indexBytes;
+    expect(animation::encodeProjectIndex(p, indexBytes), "fixture index encodes");
+    const std::string indexPayload(indexBytes.begin(), indexBytes.end());
+    makeArchive({{"manifest.json", json}, {"animation/index.bin", indexPayload}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "missing referenced blob rejected");
+    makeArchive({{"manifest.json", json}, {"animation/index.bin", indexPayload}, {"animation/blobs/7.lz4", "corrupt"}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "corrupt referenced blob rejected");
+    auto wrongSize = manifest; wrongSize.width = 512;
+    const std::string blobPayload(blob.begin(), blob.end());
+    makeArchive({{"manifest.json", writeManifestJson(wrongSize)}, {"animation/index.bin", indexPayload}, {"animation/blobs/7.lz4", blobPayload}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "animation and painting dimension mismatch rejected");
+    makeArchive({{"manifest.json", json}, {"animation/index.bin", "KRANIM02"}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "unsupported animation index rejected");
+    makeArchive({{"manifest.json", json}, {"animation/blobs/7.lz4", "orphan"}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "animation blob without index rejected");
+    makeArchive({{"manifest.json", json}, {"animation/blobs/../index.bin", "x"}});
+    expect(!DocumentSerializer::importZip(hostile.string(), dest.string()) && !fs::exists(dest), "animation path traversal rejected");
+    fs::remove_all(base, ec);
+}
+
 void testPreviewAndImageImport() {
     const fs::path root = fs::temp_directory_path() / "kravation-phase4-preview";
     std::error_code ec;
@@ -277,6 +365,7 @@ int main() {
     testHalfRoundTrip();
     testManifestRoundTrip();
     testJournalZipAndRecovery();
+    testAnimationArchive();
     testPreviewAndImageImport();
     testMaskedSampleUsesMaskAlpha();
     if (gFailures != 0) {

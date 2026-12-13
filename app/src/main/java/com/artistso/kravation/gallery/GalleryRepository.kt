@@ -70,9 +70,7 @@ class GalleryRepository(context: Context) {
             dest.deleteRecursively()
             return@withContext null
         }
-        dest.walkBottomUp().forEach { file ->
-            if (file.isFile && file.name.endsWith(".tmp")) file.delete()
-        }
+        cleanupPaintingTemps(dest)
         val parsed = ManifestCodec.parse(File(dest, "manifest.json").readText()) ?: run {
             dest.deleteRecursively()
             return@withContext null
@@ -89,17 +87,33 @@ class GalleryRepository(context: Context) {
         GalleryProject(id, dest, updated, thumb)
     }
 
-    private fun writeManifest(dir: File, manifest: ArtManifest): Boolean {
-        val file = File(dir, "manifest.json")
-        val tmp = File(dir, "manifest.json.tmp")
-        tmp.writeText(ManifestCodec.write(manifest))
-        if (!tmp.renameTo(file)) {
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.delete()
-                return false
-            }
+    private fun writeManifest(dir: File, manifest: ArtManifest): Boolean =
+        writeGalleryManifest(dir, ManifestCodec.write(manifest))
+}
+
+// Never delete the old manifest if replacement fails. Animation metadata lives
+// alongside it and must remain attached to a readable project.
+internal fun writeGalleryManifest(dir: File, content: String): Boolean {
+    val file = File(dir, "manifest.json")
+    val tmp = File(dir, "manifest.json.tmp")
+    return try {
+        tmp.outputStream().use { stream ->
+            stream.write(content.toByteArray(Charsets.UTF_8))
+            stream.fd.sync()
         }
-        return true
+        if (tmp.renameTo(file)) true else {
+            tmp.delete()
+            false
+        }
+    } catch (_: java.io.IOException) {
+        tmp.delete()
+        false
+    }
+}
+
+// Animation owns its own recovery namespace; do not clean inside it.
+internal fun cleanupPaintingTemps(dir: File) {
+    dir.walkTopDown().onEnter { it != File(dir, "animation") }.forEach { file ->
+        if (file.isFile && file.name.endsWith(".tmp")) file.delete()
     }
 }

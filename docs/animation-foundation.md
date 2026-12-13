@@ -19,8 +19,8 @@ app, JNI, or the rendering engine.
 
 A **standalone experimental** v1 cel index and immutable LZ4 tile store now
 exist in `animation/project_index.h` and `animation/cel_store.h`. They are host
-tested but not connected to the app or the in-memory Sequence. No animation
-data is currently created, loaded, saved or exported by the app.
+tested but not connected to the app or the in-memory Sequence. The app still does not create or edit animation projects; its archive path can
+round-trip experimental animation projects constructed externally.
 There is no animation UI, cel drawing, playback, onion skin, camera or audio.
 The animation undo history is not the existing painting undo history.
 
@@ -29,14 +29,20 @@ The animation undo history is not the existing painting undo history.
 Do not write production animation data into existing projects until its
 persistence and interchange are implemented together:
 
-* `DocumentSerializer::exportDirectory` exports only `manifest.json`, a
-  thumbnail and recognized files in `tiles/`; `importZip` rejects other entries.
-  The exporter now refuses any project with an `animation` entry rather than
-  silently omitting it. Import still rejects animation entries; animation
-  interchange is not implemented. Import also refuses existing destinations.
-* Archive creation currently buffers the ZIP in memory, import reads up to
-  512 MiB into memory, and each imported entry is capped at 8 MiB. Long animation
-  projects require streaming and explicit size/resource limits.
+* Experimental v1 animation sidecars now round-trip through `.artdoc`, including
+  unreferenced canonical cel blobs retained for recovery. Unsupported, corrupt,
+  missing, mismatched or unknown animation data is rejected rather than dropped.
+  Import refuses existing destinations and publishes the manifest last.
+* Archives stream to/from files rather than buffering the whole ZIP; extraction
+  still buffers one entry and miniz holds the central directory in memory. Both
+  compressed archive and total expanded content are capped at 512 MiB, individual
+  entries at 8 MiB (2 MiB for cel blobs), and archives at 100,000 entries. The
+  limit is deliberately not a professional long-sequence guarantee. Export must
+  operate on a quiescent project: snapshots/concurrent writer coordination have
+  not yet been implemented. The boolean import/export API cannot express a
+  post-publication directory-sync failure, and crash/power-loss behavior is not
+  verified on Android filesystems. Gallery duplicate is not a consistent snapshot
+  if files are modified concurrently.
 * Both native and Kotlin code write the existing v1 manifest. Kotlin gallery
   rename/duplicate reconstruct it from known fields, so embedding new fields in
   that manifest without coordinated versioning can discard them.
@@ -91,7 +97,22 @@ writes and old versions may leave unreferenced blobs, deliberately retained
 until recovery, backup and undo ownership are specified. Decompression and
 validation are synchronous and must not run on the drawing path.
 
-The schema and format are experimental until archive, gallery, rendering,
-recovery, Android filesystem and compatibility tests are complete. These host
+The schema and format are experimental until gallery, rendering, recovery,
+Android filesystem and compatibility tests are complete. These host
 tests do not establish power-loss behavior on every Android filesystem. Do not
 enable animation editing or put user artwork in this store yet.
+
+## Archive compatibility and safety
+
+A v1 archive contains the painting manifest, recognized painting tiles, optional
+thumbnail and the animation index plus all canonical numbered blob files, not
+just currently referenced blobs. ZIP64 supports the entry-count bound. Unknown
+animation paths and unsupported versions are refused; duplicate archive names,
+invalid paths, missing/corrupt referenced blobs and dimension mismatches fail.
+Imports extract into a private staging directory, verify before moving data,
+and move the manifest last so an interrupted import is not listed as a project.
+A successful import can still leave an orphaned staging directory after a crash.
+Older Kravation releases must not be used to edit or re-export animation
+projects: they do not understand their contents and some older exporters could
+silently omit them. Archive validation is not a guarantee against all malicious
+ZIPs or concurrent filesystem modification.

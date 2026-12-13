@@ -1,11 +1,13 @@
 #include "storage/document_serializer.h"
 
 #include "layers/undo_manager.h"
+#include "animation/cel_store.h"
 
 #include <miniz.h>
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -16,6 +18,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <unistd.h>
 #include <utility>
 
@@ -109,6 +112,12 @@ void purgeTmp(const fs::path& root) {
     fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
     const fs::recursive_directory_iterator end;
     for (; !ec && it != end; it.increment(ec)) {
+        // Animation owns its own recovery files; painting cleanup must not
+        // erase unknown or interrupted animation transactions.
+        if (it->path() == root / "animation") {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (!it->is_regular_file(ec)) {
             continue;
         }
@@ -374,19 +383,21 @@ std::string tileFileName(uint32_t layer, int32_t tx, int32_t ty) {
 }
 
 bool parseTileFileName(const std::string& name, uint32_t& layer, int32_t& tx, int32_t& ty) {
-    unsigned int id = 0;
-    int a = 0;
-    int b = 0;
-    if (std::sscanf(name.c_str(), "L%u_%d_%d.lz4", &id, &a, &b) != 3) {
-        return false;
-    }
-    const std::string expected = tileFileName(id, a, b);
-    if (expected != name) {
-        return false;
-    }
-    layer = id;
-    tx = a;
-    ty = b;
+    // from_chars rejects overflow instead of scanf's undefined numeric overflow.
+    if (name.size() < 10 || name[0] != 'L' || name.compare(name.size() - 4, 4, ".lz4") != 0) return false;
+    const auto first = name.find('_', 1);
+    const auto second = first == std::string::npos ? first : name.find('_', first + 1);
+    if (first == std::string::npos || second == std::string::npos) return false;
+    uint32_t id = 0;
+    int32_t a = 0, b = 0;
+    const char* begin = name.data();
+    const auto read = [](const char* from, const char* to, auto& value) {
+        const auto result = std::from_chars(from, to, value);
+        return result.ec == std::errc{} && result.ptr == to;
+    };
+    if (!read(begin + 1, begin + first, id) || !read(begin + first + 1, begin + second, a) ||
+        !read(begin + second + 1, begin + name.size() - 4, b) || tileFileName(id, a, b) != name) return false;
+    layer = id; tx = a; ty = b;
     return true;
 }
 
@@ -470,23 +481,69 @@ bool readFile(const fs::path& path, std::vector<char>& out, uint64_t maxBytes = 
     return true;
 }
 
+// Bounded experimental interchange: avoids buffering whole archives, but does
+// not yet claim long-animation scale. Limits apply on both export and import.
+constexpr uint64_t kArchiveLimit = 512ull << 20;
+constexpr size_t kArchiveEntries = 100000;
+
+bool animationBlobName(const std::string& name) {
+    constexpr const char* prefix = "animation/blobs/";
+    if (name.rfind(prefix, 0) != 0 || name.size() <= 20 || name.substr(name.size() - 4) != ".lz4") return false;
+    const auto digits = name.substr(16, name.size() - 20);
+    if (digits.empty() || digits.size() > 20 || digits[0] == '0') return false;
+    uint64_t id = 0;
+    for (char c : digits) {
+        if (c < '0' || c > '9' || id > (UINT64_MAX - static_cast<unsigned>(c - '0')) / 10) return false;
+        id = id * 10 + static_cast<unsigned>(c - '0');
+    }
+    return id != 0;
+}
+
 bool zipEntryAllowed(const std::string& name) {
-    if (name.empty() || name.front() == '/' || name.front() == '\\') {
-        return false;
-    }
-    if (name.find('\\') != std::string::npos || name.find(':') != std::string::npos) {
-        return false;
-    }
-    if (name == "manifest.json" || name == "thumbnail.webp") {
-        return true;
-    }
-    if (name.rfind("tiles/", 0) != 0) {
-        return false;
-    }
+    if (name == "manifest.json" || name == "thumbnail.webp" || name == "animation/index.bin" || animationBlobName(name)) return true;
+    if (name.rfind("tiles/", 0) != 0) return false;
     uint32_t layer = 0;
-    int32_t tx = 0;
-    int32_t ty = 0;
+    int32_t tx = 0, ty = 0;
     return parseTileFileName(name.substr(6), layer, tx, ty);
+}
+
+bool zipDirectoryAllowed(const std::string& name) {
+    return name == "tiles/" || name == "animation/" || name == "animation/blobs/";
+}
+
+bool pathExists(const fs::path& p, bool& exists) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(p, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return false;
+    exists = status.type() != fs::file_type::not_found;
+    return true;
+}
+
+bool regularNoSymlink(const fs::path& p) {
+    std::error_code ec;
+    return fs::symlink_status(p, ec).type() == fs::file_type::regular && !ec;
+}
+
+// Unknown animation files may contain recovery data or a future schema. Refuse
+// export instead of dropping them. Canonical, unreferenced blobs are preserved.
+bool animationFiles(const fs::path& root, std::vector<std::string>& files, const DocumentManifest& manifest) {
+    animation::ProjectIndex index;
+    if (!animation::loadCelProject(root, index) || index.width != manifest.width || index.height != manifest.height) return false;
+    std::error_code ec;
+    if (fs::symlink_status(root / "animation", ec).type() != fs::file_type::directory || ec) return false;
+    fs::recursive_directory_iterator it(root / "animation", ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const auto status = it->symlink_status(ec);
+        if (ec) return false;
+        const std::string name = it->path().lexically_relative(root).generic_string();
+        if (status.type() == fs::file_type::directory) {
+            if (name != "animation/blobs") return false;
+        } else if (status.type() == fs::file_type::regular) {
+            if (name != "animation/index.bin" && !animationBlobName(name)) return false;
+            files.push_back(name);
+        } else return false;
+    }
+    return !ec;
 }
 
 void fillActiveTiles(DocumentManifest& manifest, const std::unordered_map<TileKey, TileSlot, TileKeyHash>& tiles) {
@@ -1105,135 +1162,154 @@ bool DocumentSerializer::exportZip(const std::string& zipPath) {
 
 bool DocumentSerializer::exportDirectory(const std::string& directory, const std::string& zipPath) {
     const fs::path root(directory);
-    // Painting-only archives cannot yet represent animation. Never silently drop it.
-    std::error_code animationEc;
-    const auto animationStatus = fs::symlink_status(root / "animation", animationEc);
-    if ((animationEc && animationEc != std::errc::no_such_file_or_directory) ||
-        animationStatus.type() != fs::file_type::not_found) return false;
-    std::vector<char> manifest;
-    if (!readFile(root / "manifest.json", manifest)) {
-        return false;
+    std::error_code pathEc;
+    const fs::path canonicalRoot = fs::weakly_canonical(root, pathEc);
+    if (pathEc) return false;
+    const fs::path canonicalDest = fs::weakly_canonical(fs::path(zipPath), pathEc);
+    if (pathEc) return false;
+    auto r = canonicalRoot.begin(), d = canonicalDest.begin();
+    while (r != canonicalRoot.end() && d != canonicalDest.end() && *r == *d) { ++r; ++d; }
+    if (r == canonicalRoot.end()) return false; // Do not overwrite any project file.
+    std::vector<char> manifestBytes;
+    DocumentManifest manifest;
+    if (!regularNoSymlink(root / "manifest.json") || !readFile(root / "manifest.json", manifestBytes) ||
+        !parseManifestJson(std::string(manifestBytes.begin(), manifestBytes.end()), manifest)) return false;
+    std::vector<std::string> files{"manifest.json"};
+    bool exists = false;
+    if (!pathExists(root / "thumbnail.webp", exists)) return false;
+    if (exists) {
+        if (!regularNoSymlink(root / "thumbnail.webp")) return false;
+        files.emplace_back("thumbnail.webp");
     }
+    if (!pathExists(root / "animation", exists)) return false;
+    if (exists && !animationFiles(root, files, manifest)) return false;
+    std::error_code ec;
+    if (!pathExists(root / "tiles", exists)) return false;
+    if (exists) {
+        if (fs::symlink_status(root / "tiles", ec).type() != fs::file_type::directory || ec) return false;
+        fs::directory_iterator it(root / "tiles", ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+            const auto name = "tiles/" + it->path().filename().string();
+            if (!zipEntryAllowed(name)) continue; // legacy painting journal scratch files
+            if (!regularNoSymlink(it->path())) return false;
+            files.push_back(name);
+        }
+        if (ec) return false;
+    }
+    if (files.size() > kArchiveEntries) return false;
+    uint64_t total = 0;
+    for (const auto& name : files) {
+        const auto size = fs::file_size(root / name, ec);
+        const uint64_t perFile = animationBlobName(name) ? animation::kMaxCelBlobBytes : (8ull << 20);
+        if (ec || size > perFile || size > kArchiveLimit - total) return false;
+        total += size;
+    }
+    const fs::path dest(zipPath);
+    std::string pattern = dest.string() + ".XXXXXX";
+    std::vector<char> tmp(pattern.begin(), pattern.end()); tmp.push_back('\0');
+    int fd = ::mkstemp(tmp.data());
+    if (fd < 0) return false;
+    FILE* file = ::fdopen(fd, "w+b");
+    if (!file) { ::close(fd); ::unlink(tmp.data()); return false; }
     mz_zip_archive zip;
     mz_zip_zero_struct(&zip);
-    if (!mz_zip_writer_init_heap(&zip, 0, 64 * 1024)) {
-        return false;
+    bool initialized = mz_zip_writer_init_cfile(&zip, file, MZ_ZIP_FLAG_WRITE_ZIP64) == MZ_TRUE;
+    bool ok = initialized;
+    for (const auto& name : files) {
+        if (!ok) break;
+        ok = mz_zip_writer_add_file(&zip, name.c_str(), (root / name).c_str(), nullptr, 0, MZ_NO_COMPRESSION) == MZ_TRUE;
     }
-    bool ok = mz_zip_writer_add_mem(
-        &zip,
-        "manifest.json",
-        manifest.data(),
-        manifest.size(),
-        MZ_DEFAULT_LEVEL
-    ) == MZ_TRUE;
-    std::vector<char> thumb;
-    if (ok && readFile(root / "thumbnail.webp", thumb) && !thumb.empty()) {
-        ok = mz_zip_writer_add_mem(&zip, "thumbnail.webp", thumb.data(), thumb.size(), MZ_NO_COMPRESSION) == MZ_TRUE;
-    }
-    std::error_code ec;
-    if (ok && fs::exists(root / "tiles", ec)) {
-        fs::directory_iterator it(root / "tiles", ec);
-        const fs::directory_iterator end;
-        for (; ok && !ec && it != end; it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
-            const std::string name = it->path().filename().string();
-            uint32_t layer = 0;
-            int32_t tx = 0;
-            int32_t ty = 0;
-            if (!parseTileFileName(name, layer, tx, ty)) continue;
-            std::vector<char> blob;
-            if (!readFile(it->path(), blob)) {
-                ok = false;
-                break;
-            }
-            const std::string entry = "tiles/" + name;
-            ok = mz_zip_writer_add_mem(&zip, entry.c_str(), blob.data(), blob.size(), MZ_NO_COMPRESSION) == MZ_TRUE;
-        }
-    }
-    void* buffer = nullptr;
-    size_t size = 0;
-    if (ok) {
-        ok = mz_zip_writer_finalize_heap_archive(&zip, &buffer, &size) == MZ_TRUE;
-    }
-    mz_zip_writer_end(&zip);
-    if (!ok || buffer == nullptr) {
-        if (buffer != nullptr) mz_free(buffer);
-        return false;
-    }
-    const bool wrote = atomicWrite(fs::path(zipPath), buffer, size);
-    mz_free(buffer);
-    return wrote;
+    if (ok) ok = mz_zip_writer_finalize_archive(&zip) == MZ_TRUE;
+    if (initialized) ok = (mz_zip_writer_end(&zip) == MZ_TRUE) && ok;
+    if (ok) ok = std::fflush(file) == 0 && ::fsync(fd) == 0;
+    ok = (std::fclose(file) == 0) && ok;
+    if (ok) { const auto size = fs::file_size(tmp.data(), ec); ok = !ec && size <= kArchiveLimit; }
+    if (ok) ok = ::rename(tmp.data(), dest.c_str()) == 0;
+    if (!ok) ::unlink(tmp.data());
+    return ok;
 }
 
 bool DocumentSerializer::importZip(const std::string& zipPath, const std::string& destDirectory) {
-    std::vector<char> zipBytes;
-    if (!readFile(fs::path(zipPath), zipBytes, 512ull << 20) || zipBytes.empty()) {
-        return false;
-    }
+    std::error_code ec;
+    const auto archiveSize = fs::file_size(zipPath, ec);
+    if (ec || archiveSize == 0 || archiveSize > kArchiveLimit) return false;
     mz_zip_archive zip;
     mz_zip_zero_struct(&zip);
-    if (!mz_zip_reader_init_mem(&zip, zipBytes.data(), zipBytes.size(), 0)) {
-        return false;
-    }
+    if (!mz_zip_reader_init_file(&zip, zipPath.c_str(), 0)) return false;
     const mz_uint count = mz_zip_reader_get_num_files(&zip);
-    if (count == 0 || count > 100000) {
-        mz_zip_reader_end(&zip);
-        return false;
-    }
+    if (count == 0 || count > kArchiveEntries) { mz_zip_reader_end(&zip); return false; }
     const fs::path root(destDirectory);
-    std::error_code ec;
-    // Claim a new destination; never erase an existing project on import.
-    if (!fs::create_directory(root, ec) || ec) {
-        mz_zip_reader_end(&zip);
-        return false;
+    if (!fs::create_directory(root, ec) || ec) { mz_zip_reader_end(&zip); return false; }
+    if (!animation::detail::syncDirectory(root.parent_path().empty() ? fs::path(".") : root.parent_path())) {
+        fs::remove_all(root, ec); mz_zip_reader_end(&zip); return false;
     }
-    fs::create_directories(root / "tiles", ec);
-    if (ec) {
-        fs::remove_all(root, ec);
-        mz_zip_reader_end(&zip);
-        return false;
-    }
-    bool sawManifest = false;
-    bool ok = true;
+    const fs::path stage = root / ".incoming";
+    fs::create_directory(stage, ec);
+    bool ok = !ec, sawManifest = false, sawAnimation = false, sawIndex = false;
+    uint64_t total = 0;
+    std::unordered_set<std::string> names;
     for (mz_uint i = 0; i < count && ok; ++i) {
         mz_zip_archive_file_stat stat;
-        if (!mz_zip_reader_file_stat(&zip, i, &stat)) {
-            ok = false;
-            break;
+        const mz_uint length = mz_zip_reader_get_filename(&zip, i, nullptr, 0);
+        if (!length || length > 256 || !mz_zip_reader_file_stat(&zip, i, &stat) || !stat.m_is_supported) { ok = false; break; }
+        std::vector<char> buf(length);
+        if (mz_zip_reader_get_filename(&zip, i, buf.data(), length) != length || std::strlen(buf.data()) != length - 1) { ok = false; break; }
+        const std::string name(buf.data());
+        if (!names.insert(name).second) { ok = false; break; }
+        if (stat.m_is_directory) {
+            if (!zipDirectoryAllowed(name)) ok = false;
+            if (name.rfind("animation/", 0) == 0) sawAnimation = true;
+            continue;
         }
-        if (stat.m_is_directory) continue;
-        std::string name = stat.m_filename;
-        std::replace(name.begin(), name.end(), '\\', '/');
-        if (!zipEntryAllowed(name)) {
-            ok = false;
-            break;
-        }
-        if (stat.m_uncomp_size > (8ull << 20)) {
-            ok = false;
-            break;
-        }
+        if (!zipEntryAllowed(name)) { ok = false; break; }
+        const uint64_t perFile = animationBlobName(name) ? animation::kMaxCelBlobBytes : (8ull << 20);
+        if (stat.m_uncomp_size > perFile || stat.m_uncomp_size > kArchiveLimit - total) { ok = false; break; }
+        total += stat.m_uncomp_size;
         size_t extracted = 0;
         void* data = mz_zip_reader_extract_to_heap(&zip, i, &extracted, 0);
-        if (data == nullptr) {
-            ok = false;
-            break;
-        }
-        ok = atomicWrite(root / name, data, extracted);
+        if (!data || extracted != stat.m_uncomp_size) { if (data) mz_free(data); ok = false; break; }
+        ok = atomicWrite(stage / name, data, extracted);
         mz_free(data);
         if (name == "manifest.json") sawManifest = true;
+        if (name.rfind("animation/", 0) == 0) sawAnimation = true;
+        if (name == "animation/index.bin") sawIndex = true;
     }
     mz_zip_reader_end(&zip);
-    if (!ok || !sawManifest) {
-        fs::remove_all(root, ec);
-        return false;
+    std::vector<char> manifestBytes;
+    DocumentManifest manifest;
+    if (ok) ok = sawManifest && readFile(stage / "manifest.json", manifestBytes) &&
+        parseManifestJson(std::string(manifestBytes.begin(), manifestBytes.end()), manifest);
+    if (ok && sawAnimation) {
+        animation::ProjectIndex index;
+        ok = sawIndex && animation::loadCelProject(stage, index) && index.width == manifest.width && index.height == manifest.height;
     }
-    DocumentSerializer check;
-    if (!check.open(destDirectory)) {
-        fs::remove_all(root, ec);
-        return false;
+    if (ok) {
+        fs::create_directories(stage / "tiles", ec);
+        ok = !ec;
     }
-    check.close();
-    return true;
+    // Sync extracted files' directory entries before publishing. Failure before
+    // the manifest rename can still be rolled back without exposing a project.
+    if (ok && sawAnimation) {
+        bool blobs = false;
+        ok = pathExists(stage / "animation" / "blobs", blobs);
+        if (ok && blobs) ok = animation::detail::syncDirectory(stage / "animation" / "blobs");
+        if (ok) ok = animation::detail::syncDirectory(stage / "animation");
+    }
+    if (ok) ok = animation::detail::syncDirectory(stage / "tiles") && animation::detail::syncDirectory(stage);
+    // Publish manifest last: an interrupted import is never listed as a project.
+    for (const char* name : {"tiles", "animation", "thumbnail.webp"}) {
+        if (!ok) break;
+        bool present = false;
+        if (!pathExists(stage / name, present)) { ok = false; break; }
+        if (present) { fs::rename(stage / name, root / name, ec); ok = !ec; }
+    }
+    if (ok) ok = animation::detail::syncDirectory(root);
+    if (ok) { fs::rename(stage / "manifest.json", root / "manifest.json", ec); ok = !ec; }
+    // After publication never remove it: a sync failure leaves durability
+    // uncertain, not a safely reversible failed import (the API returns bool).
+    if (ok) { animation::detail::syncDirectory(root); fs::remove_all(stage, ec); }
+    else fs::remove_all(root, ec);
+    return ok;
 }
 
 namespace {
