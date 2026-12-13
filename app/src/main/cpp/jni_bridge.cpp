@@ -15,10 +15,13 @@
 #include "camera/viewport_camera.h"
 #include "core/vulkan_context.h"
 #include "core/vulkan_stroke_compositor.h"
+#include "geometry/perspective_guide.h"
+#include "geometry/quickshape_recognizer.h"
 #include "gles/gles_stroke_renderer.h"
 #include "interop/ahb_interop.h"
 #include "layers/layer_document.h"
 #include "layers/tile_types.h"
+#include "liquify/liquify_engine.h"
 #include "storage/document_serializer.h"
 
 #include <unistd.h>
@@ -60,6 +63,12 @@ struct ArtEngineContext {
     BrushStyle liveStyle{};
     BrushStyle strokeStyle{};
     bool strokeOpen = false;
+
+    AssistedDrawingGuide guide;
+    bool quickShapeEnabled = true;
+    bool quickShapeSnapped = false;
+    QuickShapeResult activeQuickShape{};
+    std::vector<RawStylusPoint> currentStrokeRawPoints;
 
     std::vector<RawStylusPoint> realPointScratch;
     std::vector<RawStylusPoint> predictedPointScratch;
@@ -513,6 +522,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeBeginStroke(
     std::lock_guard<std::mutex> lock(ctx->mutex);
     ctx->spline.reset();
     ctx->currentStrokeStamps.clear();
+    ctx->currentStrokeRawPoints.clear();
+    ctx->quickShapeSnapped = false;
+    ctx->activeQuickShape = {};
     ctx->strokeStyle = ctx->liveStyle;
     ctx->strokeOpen = true;
     if (ctx->activeStrokeSurface.glFbo != 0) {
@@ -586,27 +598,6 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
     }
 
     const BrushStyle& style = ctx->strokeOpen ? ctx->strokeStyle : ctx->liveStyle;
-
-    ctx->stampScratch.clear();
-    if (!ctx->realPointScratch.empty()) {
-        ctx->spline.appendPoints(
-            ctx->realPointScratch.data(),
-            ctx->realPointScratch.size(),
-            style.preset,
-            ctx->stampScratch
-        );
-    }
-
-    ctx->predictedStampScratch.clear();
-    if (!ctx->predictedPointScratch.empty()) {
-        ctx->spline.previewPredictedPoints(
-            ctx->predictedPointScratch.data(),
-            ctx->predictedPointScratch.size(),
-            style.preset,
-            ctx->predictedStampScratch
-        );
-    }
-
     const uint32_t canvasW = ctx->canvasWidthPx();
     const uint32_t canvasH = ctx->canvasHeightPx();
     float drawColor[4];
@@ -619,20 +610,93 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
         0.0f,
         static_cast<float>(canvasH)
     );
-    if (!ctx->stampScratch.empty()) {
-        ctx->glesRenderer.renderRealStampsToStrokeSurface(
-            ctx->activeStrokeSurface.glFbo,
-            canvasW,
-            canvasH,
-            canvasOrtho,
-            drawColor,
-            style.grainContrast,
-            style.grainBlend,
-            style.shapeId,
-            style.grainId,
-            ctx->stampScratch
-        );
-        ctx->rememberRealStamps(ctx->stampScratch);
+
+    ctx->stampScratch.clear();
+    ctx->predictedStampScratch.clear();
+
+    if (ctx->quickShapeSnapped) {
+        if (!ctx->realPointScratch.empty()) {
+            const RawStylusPoint& drag = ctx->realPointScratch.back();
+            QuickShapeRecognizer::updateDraggedHandle(ctx->activeQuickShape, drag.x, drag.y);
+            QuickShapeRecognizer::tessellateQuickShapeStamps(
+                ctx->activeQuickShape,
+                style.preset,
+                ctx->stampScratch
+            );
+            ctx->glesRenderer.clearFboTransparent(
+                ctx->activeStrokeSurface.glFbo,
+                canvasW,
+                canvasH
+            );
+            ctx->currentStrokeStamps.clear();
+            if (!ctx->stampScratch.empty()) {
+                ctx->glesRenderer.renderRealStampsToStrokeSurface(
+                    ctx->activeStrokeSurface.glFbo,
+                    canvasW,
+                    canvasH,
+                    canvasOrtho,
+                    drawColor,
+                    style.grainContrast,
+                    style.grainBlend,
+                    style.shapeId,
+                    style.grainId,
+                    ctx->stampScratch
+                );
+                ctx->rememberRealStamps(ctx->stampScratch);
+            }
+        }
+    } else {
+        if (!ctx->realPointScratch.empty()) {
+            if (ctx->guide.enabled) {
+                if (ctx->currentStrokeRawPoints.empty()) {
+                    ctx->guide.onStrokeStart(ctx->realPointScratch.front());
+                }
+                for (RawStylusPoint& pt : ctx->realPointScratch) {
+                    pt = ctx->guide.constrainPoint(pt);
+                }
+                for (RawStylusPoint& pt : ctx->predictedPointScratch) {
+                    pt = ctx->guide.constrainPoint(pt);
+                }
+            }
+            if (ctx->currentStrokeRawPoints.size() < 4096u) {
+                ctx->currentStrokeRawPoints.insert(
+                    ctx->currentStrokeRawPoints.end(),
+                    ctx->realPointScratch.begin(),
+                    ctx->realPointScratch.end()
+                );
+            }
+            ctx->spline.appendPoints(
+                ctx->realPointScratch.data(),
+                ctx->realPointScratch.size(),
+                style.preset,
+                ctx->stampScratch
+            );
+        }
+
+        if (!ctx->predictedPointScratch.empty()) {
+            ctx->spline.previewPredictedPoints(
+                ctx->predictedPointScratch.data(),
+                ctx->predictedPointScratch.size(),
+                style.preset,
+                ctx->predictedStampScratch
+            );
+        }
+
+        if (!ctx->stampScratch.empty()) {
+            ctx->glesRenderer.renderRealStampsToStrokeSurface(
+                ctx->activeStrokeSurface.glFbo,
+                canvasW,
+                canvasH,
+                canvasOrtho,
+                drawColor,
+                style.grainContrast,
+                style.grainBlend,
+                style.shapeId,
+                style.grainId,
+                ctx->stampScratch
+            );
+            ctx->rememberRealStamps(ctx->stampScratch);
+        }
     }
 
     float frontMvp[16];
@@ -1338,6 +1402,280 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDuplicateLayer(
     if (!ctx) return 0;
     std::lock_guard<std::mutex> lock(ctx->mutex);
     return static_cast<jint>(ctx->document.duplicateLayer(ctx->vulkan, static_cast<uint32_t>(layerId)));
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetQuickShapeEnabled(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jboolean enabled
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->quickShapeEnabled = (enabled == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeTriggerQuickShapeSnap(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jint logicalWidth,
+    jint logicalHeight,
+    jint targetFboId,
+    jint bufferWidth,
+    jint bufferHeight,
+    jfloatArray transformArr
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || logicalWidth <= 0 || logicalHeight <= 0) return 0;
+
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (!ctx->quickShapeEnabled || !ctx->strokeOpen || ctx->quickShapeSnapped ||
+        ctx->currentStrokeRawPoints.size() < 6u) {
+        return 0;
+    }
+    if (!ctx->ensureGpuSurfacesOnGlThread(
+            static_cast<uint32_t>(logicalWidth),
+            static_cast<uint32_t>(logicalHeight))) {
+        return 0;
+    }
+
+    QuickShapeResult res = QuickShapeRecognizer::recognize(ctx->currentStrokeRawPoints);
+    if (res.type == QuickShapeType::None) {
+        return 0;
+    }
+
+    const BrushStyle& style = ctx->strokeStyle;
+    ctx->stampScratch.clear();
+    QuickShapeRecognizer::tessellateQuickShapeStamps(res, style.preset, ctx->stampScratch);
+    if (ctx->stampScratch.empty()) {
+        return 0;
+    }
+
+    const uint32_t canvasW = ctx->canvasWidthPx();
+    const uint32_t canvasH = ctx->canvasHeightPx();
+    float drawColor[4];
+    strokePreviewColor(*ctx, style, drawColor);
+    float canvasOrtho[16];
+    buildOrthoMatrix(canvasOrtho, 0.0f, static_cast<float>(canvasW), 0.0f, static_cast<float>(canvasH));
+
+    ctx->glesRenderer.clearFboTransparent(ctx->activeStrokeSurface.glFbo, canvasW, canvasH);
+    ctx->glesRenderer.renderRealStampsToStrokeSurface(
+        ctx->activeStrokeSurface.glFbo,
+        canvasW,
+        canvasH,
+        canvasOrtho,
+        drawColor,
+        style.grainContrast,
+        style.grainBlend,
+        style.shapeId,
+        style.grainId,
+        ctx->stampScratch
+    );
+
+    ctx->currentStrokeStamps.clear();
+    ctx->rememberRealStamps(ctx->stampScratch);
+    ctx->activeQuickShape = std::move(res);
+    ctx->quickShapeSnapped = true;
+
+    float viewToBuffer[16];
+    readViewToBuffer(env, transformArr, viewToBuffer);
+    float frontMvp[16];
+    ctx->camera.buildPresentationMvp(
+        frontMvp,
+        static_cast<float>(bufferWidth),
+        static_cast<float>(bufferHeight),
+        viewToBuffer
+    );
+    ctx->predictedStampScratch.clear();
+    ctx->glesRenderer.presentActiveStrokeToFrontBuffer(
+        ctx->activeStrokeSurface.glTexture,
+        canvasW,
+        canvasH,
+        static_cast<GLuint>(targetFboId),
+        static_cast<uint32_t>(bufferWidth),
+        static_cast<uint32_t>(bufferHeight),
+        frontMvp,
+        style.masterOpacity(),
+        drawColor,
+        style.grainContrast,
+        style.grainBlend,
+        style.shapeId,
+        style.grainId,
+        ctx->predictedStampScratch,
+        false,
+        0,
+        0,
+        0,
+        0,
+        ctx->document.erasing(),
+        ctx->committedCanvasSurface.glTexture
+    );
+
+    LOGI("QuickShape snapped: type=%u stamps=%zu",
+         static_cast<unsigned>(ctx->activeQuickShape.type),
+         ctx->currentStrokeStamps.size());
+    return static_cast<jint>(ctx->activeQuickShape.type);
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeSetGuideMode(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle, jint mode
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    const uint32_t w = ctx->canvasWidthPx();
+    const uint32_t h = ctx->canvasHeightPx();
+    const auto clamped = static_cast<GuideMode>(std::clamp(static_cast<int>(mode), 0, 3));
+    ctx->guide.configure(clamped, static_cast<float>(w), static_cast<float>(h));
+    LOGI("Perspective guide mode=%d (%ux%u)", static_cast<int>(clamped), w, h);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeBeginEffectSession(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.beginEffectSession(ctx->vulkan) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeUpdateFilterPreview(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jint kind,
+    jfloat hueDeg,
+    jfloat saturation,
+    jfloat brightness,
+    jfloat blurRadiusPx,
+    jfloat halftoneCellPx,
+    jfloat aberrationPx,
+    jboolean useCurves,
+    jfloat c0,
+    jfloat c1,
+    jfloat c2,
+    jfloat c3
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    LayerDocument::FilterSessionParams params;
+    params.kind = static_cast<uint32_t>(std::max(0, static_cast<int>(kind)));
+    params.hueDeg = hueDeg;
+    params.saturation = saturation;
+    params.brightness = brightness;
+    params.blurRadiusPx = blurRadiusPx;
+    params.halftoneCellPx = halftoneCellPx;
+    params.aberrationPx = aberrationPx;
+    params.useCurves = (useCurves == JNI_TRUE);
+    params.curveY[0] = c0;
+    params.curveY[1] = c1;
+    params.curveY[2] = c2;
+    params.curveY[3] = c3;
+
+    const auto& vis = ctx->camera.visibleTiles;
+    return ctx->document.updateFilterPreview(
+        ctx->vulkan, params, vis.minTx, vis.minTy, vis.maxTx, vis.maxTy
+    ) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeApplyLiquifyStep(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jint mode,
+    jfloat brushX,
+    jfloat brushY,
+    jfloat deltaX,
+    jfloat deltaY,
+    jfloat radius,
+    jfloat strength,
+    jfloat distortion
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    const auto clampedMode = static_cast<LiquifyMode>(std::clamp(static_cast<int>(mode), 0, 5));
+    const auto& vis = ctx->camera.visibleTiles;
+    return ctx->document.applyLiquifyStep(
+        ctx->vulkan,
+        clampedMode,
+        brushX,
+        brushY,
+        deltaX,
+        deltaY,
+        radius,
+        strength,
+        distortion,
+        vis.minTx,
+        vis.minTy,
+        vis.maxTx,
+        vis.maxTy
+    ) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeResetLiquifyPreview(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->document.resetLiquifyPreview(ctx->vulkan) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitEffectSession(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jboolean isLiquify,
+    jint kind,
+    jfloat hueDeg,
+    jfloat saturation,
+    jfloat brightness,
+    jfloat blurRadiusPx,
+    jfloat halftoneCellPx,
+    jfloat aberrationPx,
+    jboolean useCurves,
+    jfloat c0,
+    jfloat c1,
+    jfloat c2,
+    jfloat c3
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    LayerDocument::FilterSessionParams params;
+    params.kind = static_cast<uint32_t>(std::max(0, static_cast<int>(kind)));
+    params.hueDeg = hueDeg;
+    params.saturation = saturation;
+    params.brightness = brightness;
+    params.blurRadiusPx = blurRadiusPx;
+    params.halftoneCellPx = halftoneCellPx;
+    params.aberrationPx = aberrationPx;
+    params.useCurves = (useCurves == JNI_TRUE);
+    params.curveY[0] = c0;
+    params.curveY[1] = c1;
+    params.curveY[2] = c2;
+    params.curveY[3] = c3;
+    return ctx->document.commitEffectSession(ctx->vulkan, isLiquify == JNI_TRUE, params)
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCancelEffectSession(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->document.cancelEffectSession(ctx->vulkan);
 }
 
 } // extern "C"

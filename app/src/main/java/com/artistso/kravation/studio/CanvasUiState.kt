@@ -4,7 +4,48 @@ import androidx.compose.ui.graphics.Color
 
 enum class StudioTool { Brush, Eraser }
 
-enum class StudioPopover { Actions, Brush, Layers, Color }
+enum class StudioPopover { Actions, Brush, Layers, Color, Guides, Adjustments }
+
+enum class EffectPanelTab(val label: String, val filterKind: Int) {
+    Hsb("HSB", 0),
+    Blur("Blur", 1),
+    Halftone("Halftone", 2),
+    Chromatic("Chromatic", 3),
+    Liquify("Liquify", -1),
+}
+
+enum class LiquifyToolMode(val label: String, val nativeId: Int) {
+    Push("Push", 0),
+    TwirlCw("Twirl +", 1),
+    TwirlCcw("Twirl -", 2),
+    Pinch("Pinch", 3),
+    Expand("Expand", 4),
+    Reconstruct("Restore", 5),
+}
+
+enum class DrawingGuideMode(val label: String, val nativeId: Int) {
+    Off("Off", 0),
+    Ortho2D("2D Grid", 1),
+    OnePoint("1-Point", 2),
+    TwoPoint("2-Point", 3),
+}
+
+data class FilterDraft(
+    val tab: EffectPanelTab = EffectPanelTab.Hsb,
+    val hueDeg: Float = 0f,
+    val saturation: Float = 0f,
+    val brightness: Float = 0f,
+    val useCurves: Boolean = false,
+    val curveShadow: Float = 0.333f,
+    val curveHighlight: Float = 0.667f,
+    val blurRadiusPx: Float = 0f,
+    val halftoneCellPx: Float = 12f,
+    val aberrationPx: Float = 0f,
+    val liquifyMode: LiquifyToolMode = LiquifyToolMode.Push,
+    val liquifyRadiusPx: Float = 120f,
+    val liquifyStrength: Float = 0.65f,
+    val liquifyDistortion: Float = 0f,
+)
 
 data class BrushPresetSpec(
     val name: String,
@@ -36,6 +77,10 @@ data class CanvasUiState(
     val popover: StudioPopover? = null,
     val eyedropperArmed: Boolean = false,
     val debugOpen: Boolean = false,
+    val quickShapeEnabled: Boolean = true,
+    val guideMode: DrawingGuideMode = DrawingGuideMode.Off,
+    val effectActive: Boolean = false,
+    val filter: FilterDraft = FilterDraft(),
 ) {
     fun withColor(next: Color): CanvasUiState {
         val recent = listOf(next) + recentColors.filter { it != next }
