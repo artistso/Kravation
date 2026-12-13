@@ -672,9 +672,9 @@ int VulkanStrokeCompositor::clearCanvas(
     }
 
     int vkDoneFd = vkCtx.exportSemaphoreSyncFd(vkCtx.commitDoneSemaphore);
-    if (vkDoneFd < 0) {
-        vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
-    }
+    // Clear is not on the stroke hot path. Wait here so the sparse-tile compositor,
+    // which submits on the same queue, cannot sample the canvas mid-clear.
+    vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
     return vkDoneFd;
 }
 

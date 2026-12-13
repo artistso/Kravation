@@ -15,6 +15,7 @@ import androidx.graphics.lowlatency.BufferInfo
 import androidx.graphics.lowlatency.GLFrontBufferedRenderer
 import androidx.graphics.opengl.egl.EGLManager
 import androidx.input.motionprediction.MotionEventPredictor
+import com.artistso.kravation.bridge.LayerSnapshot
 import com.artistso.kravation.bridge.NativeRendererBridge
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -101,9 +102,12 @@ class LowLatencyCanvasView(
 
     var onViewportChanged: ((zoom: Float, rotationDeg: Float, minTx: Int, minTy: Int, maxTx: Int, maxTy: Int) -> Unit)? = null
     var onHistoryChanged: ((undoCount: Int, redoCount: Int) -> Unit)? = null
+    var onLayersChanged: ((List<LayerSnapshot>) -> Unit)? = null
 
     private var lastUndoCount = -1
     private var lastRedoCount = -1
+    private var lastLayerGeneration = -1
+    private val layerScratch = IntArray(NativeRendererBridge.MAX_LAYERS * NativeRendererBridge.LAYER_STRIDE)
     private var viewportRedrawPosted = false
 
     private val historyHook = StrokeHistoryHook(
@@ -176,6 +180,7 @@ class LowLatencyCanvasView(
                 hasActiveStrokeToCommit = hasActiveStrokeToCommit
             )
             publishHistoryFromGlThread()
+            publishLayersFromGlThread()
         }
     }
 
@@ -225,6 +230,7 @@ class LowLatencyCanvasView(
         renderer.execute {
             nativeBridge.undoOnGlThread()
             publishHistoryFromGlThread()
+            publishLayersFromGlThread()
         }
         renderer.renderMultiBufferedLayer(emptyBatchList)
     }
@@ -237,6 +243,7 @@ class LowLatencyCanvasView(
         renderer.execute {
             nativeBridge.redoOnGlThread()
             publishHistoryFromGlThread()
+            publishLayersFromGlThread()
         }
         renderer.renderMultiBufferedLayer(emptyBatchList)
     }
@@ -292,6 +299,53 @@ class LowLatencyCanvasView(
         mainHandler.post {
             onHistoryChanged?.invoke(undoCount, redoCount)
         }
+    }
+
+    private fun publishLayersFromGlThread() {
+        val generation = nativeBridge.layerGeneration()
+        if (generation == lastLayerGeneration) return
+        val count = nativeBridge.copyLayers(layerScratch)
+        lastLayerGeneration = generation
+        val layers = ArrayList<LayerSnapshot>(count)
+        val stride = NativeRendererBridge.LAYER_STRIDE
+        for (i in 0 until count) {
+            val base = i * stride
+            val flags = layerScratch[base + 1]
+            layers.add(
+                LayerSnapshot(
+                    id = layerScratch[base],
+                    visible = (flags and NativeRendererBridge.LAYER_VISIBLE) != 0,
+                    alphaLock = (flags and NativeRendererBridge.LAYER_ALPHA_LOCK) != 0,
+                    clippingMask = (flags and NativeRendererBridge.LAYER_CLIPPING) != 0,
+                    selected = (flags and NativeRendererBridge.LAYER_SELECTED) != 0,
+                    blendMode = layerScratch[base + 2],
+                    opacity = Float.fromBits(layerScratch[base + 3]),
+                    tileCount = layerScratch[base + 4],
+                )
+            )
+        }
+        val published = layers.toList()
+        mainHandler.post { onLayersChanged?.invoke(published) }
+    }
+
+    fun glAddLayer() = nativeBridge.addLayer()
+    fun glDeleteLayer(id: Int) = nativeBridge.deleteLayer(id)
+    fun glSelectLayer(id: Int) = nativeBridge.selectLayer(id)
+    fun glMoveLayer(id: Int, hudDelta: Int) = nativeBridge.moveLayer(id, hudDelta)
+    fun glSetLayerVisible(id: Int, visible: Boolean) = nativeBridge.setLayerVisible(id, visible)
+    fun glSetLayerAlphaLock(id: Int, locked: Boolean) = nativeBridge.setLayerAlphaLock(id, locked)
+    fun glSetLayerClipping(id: Int, clipping: Boolean) = nativeBridge.setLayerClipping(id, clipping)
+    fun glSetLayerOpacity(id: Int, opacity: Float) = nativeBridge.setLayerOpacity(id, opacity)
+    fun glSetLayerBlendMode(id: Int, mode: Int) = nativeBridge.setLayerBlendMode(id, mode)
+
+    fun editDocument(block: () -> Unit) {
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            block()
+            publishLayersFromGlThread()
+            publishHistoryFromGlThread()
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
     }
 
     private fun acquireSlot(strokeStart: Boolean): StrokeBatchSlot {
@@ -676,6 +730,7 @@ class LowLatencyCanvasView(
         renderer.execute {
             nativeBridge.clearCanvasOnGlThread()
             publishHistoryFromGlThread()
+            publishLayersFromGlThread()
         }
         renderer.clear()
         renderer.renderMultiBufferedLayer(emptyBatchList)

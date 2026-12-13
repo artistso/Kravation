@@ -1,0 +1,34 @@
+#version 450
+// 8x8 workgroup. The commit path dispatches 32x32 groups so 8*32 = 256.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D uTile;
+layout(set = 0, binding = 1) uniform sampler2D uStroke;
+
+layout(push_constant) uniform CommitPush {
+    ivec2 tileOrigin;
+    ivec2 canvasSize;
+    uint alphaLock;
+    float opacity;
+} uPush;
+
+void main() {
+    ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= 256 || localPx.y >= 256) {
+        return;
+    }
+    ivec2 canvasPx = uPush.tileOrigin + localPx;
+    if (canvasPx.x < 0 || canvasPx.y < 0 ||
+        canvasPx.x >= uPush.canvasSize.x || canvasPx.y >= uPush.canvasSize.y) {
+        return;
+    }
+
+    vec4 existing = imageLoad(uTile, localPx);
+    vec4 strokePremul = texelFetch(uStroke, canvasPx, 0) * clamp(uPush.opacity, 0.0, 1.0);
+    // Alpha Lock: paint only inside pixels that already have coverage.
+    if (uPush.alphaLock != 0u) {
+        strokePremul *= existing.a;
+    }
+    vec4 outColor = strokePremul + existing * (1.0 - strokePremul.a);
+    imageStore(uTile, localPx, outColor);
+}

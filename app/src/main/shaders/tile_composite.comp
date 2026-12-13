@@ -1,0 +1,143 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : enable
+
+// 16x16 threads, dispatched as 16x16 groups, cover one 256x256 tile.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint BLEND_NORMAL = 0u;
+const uint BLEND_MULTIPLY = 1u;
+const uint BLEND_SCREEN = 2u;
+const uint BLEND_OVERLAY = 3u;
+const uint BLEND_COLOR_DODGE = 4u;
+const uint BLEND_COLOR_BURN = 5u;
+const uint BLEND_LINEAR_BURN = 6u;
+const uint BLEND_ADD = 7u;
+const uint BLEND_SOFT_LIGHT = 8u;
+
+struct LayerDescriptor {
+    uint textureIndex;
+    uint maskIndex;
+    uint blendMode;
+    float opacity;
+    uint isClippingMask;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct CompositeBlob {
+    uint layerCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    vec4 background;
+    LayerDescriptor layers[48];
+};
+
+layout(set = 0, binding = 0) uniform sampler2D uLayerTiles[64];
+
+layout(std430, set = 0, binding = 1) readonly buffer LayerStackBuffer {
+    CompositeBlob blobs[];
+};
+
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uOutFlattenedTile;
+
+layout(push_constant) uniform CompositePush {
+    uint blobIndex;
+} pc;
+
+vec3 blendOverlay(vec3 base, vec3 blend) {
+    return mix(
+        2.0 * base * blend,
+        1.0 - 2.0 * (1.0 - base) * (1.0 - blend),
+        step(0.5, base)
+    );
+}
+
+vec3 blendColorDodge(vec3 base, vec3 blend) {
+    return min(vec3(1.0), base / max(vec3(1e-4), 1.0 - blend));
+}
+
+vec3 blendColorBurn(vec3 base, vec3 blend) {
+    return 1.0 - min(vec3(1.0), (1.0 - base) / max(vec3(1e-4), blend));
+}
+
+vec3 blendSoftLight(vec3 base, vec3 blend) {
+    vec3 d = mix(
+        sqrt(max(vec3(0.0), base)),
+        ((16.0 * base - 12.0) * base + 4.0) * base,
+        step(base, vec3(0.25))
+    );
+    return mix(
+        base - (1.0 - 2.0 * blend) * base * (1.0 - base),
+        base + (2.0 * blend - 1.0) * (d - base),
+        step(0.5, blend)
+    );
+}
+
+vec3 evaluateBlendRGB(uint mode, vec3 baseRGB, vec3 srcRGB) {
+    switch (mode) {
+        case BLEND_MULTIPLY: return baseRGB * srcRGB;
+        case BLEND_SCREEN: return 1.0 - (1.0 - baseRGB) * (1.0 - srcRGB);
+        case BLEND_OVERLAY: return blendOverlay(baseRGB, srcRGB);
+        case BLEND_COLOR_DODGE: return blendColorDodge(baseRGB, srcRGB);
+        case BLEND_COLOR_BURN: return blendColorBurn(baseRGB, srcRGB);
+        case BLEND_LINEAR_BURN: return max(vec3(0.0), baseRGB + srcRGB - 1.0);
+        case BLEND_ADD: return baseRGB + srcRGB;
+        case BLEND_SOFT_LIGHT: return blendSoftLight(baseRGB, srcRGB);
+        case BLEND_NORMAL:
+        default: return srcRGB;
+    }
+}
+
+vec3 toSrgb(vec3 linearRgb) {
+    return pow(max(linearRgb, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 toLinear(vec3 srgb) {
+    return pow(max(srgb, vec3(0.0)), vec3(2.2));
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (pixelCoord.x >= 256 || pixelCoord.y >= 256) {
+        return;
+    }
+
+    uint blobIndex = pc.blobIndex;
+    vec4 accum = blobs[blobIndex].background;
+    float clipBaseAlpha = 0.0;
+    uint count = min(blobs[blobIndex].layerCount, 48u);
+
+    for (uint i = 0u; i < count; ++i) {
+        LayerDescriptor layer = blobs[blobIndex].layers[i];
+        vec4 srcPremul = texelFetch(uLayerTiles[nonuniformEXT(layer.textureIndex)], pixelCoord, 0);
+        if (layer.maskIndex != 0xFFFFFFFFu) {
+            float maskVal = texelFetch(uLayerTiles[nonuniformEXT(layer.maskIndex)], pixelCoord, 0).a;
+            srcPremul *= maskVal;
+        }
+        srcPremul *= layer.opacity;
+        if (layer.isClippingMask == 0u) {
+            clipBaseAlpha = srcPremul.a;
+        } else {
+            srcPremul *= clipBaseAlpha;
+        }
+        if (srcPremul.a <= 1e-5) {
+            continue;
+        }
+        if (layer.blendMode == BLEND_NORMAL) {
+            accum = srcPremul + accum * (1.0 - srcPremul.a);
+            continue;
+        }
+        vec3 baseRGB = (accum.a > 1e-5) ? (accum.rgb / accum.a) : vec3(0.0);
+        vec3 srcRGB = srcPremul.rgb / srcPremul.a;
+        vec3 blendedRGB = toLinear(evaluateBlendRGB(layer.blendMode, toSrgb(baseRGB), toSrgb(srcRGB)));
+        vec3 outRGB = srcPremul.a * (1.0 - accum.a) * srcRGB
+            + srcPremul.a * accum.a * blendedRGB
+            + (1.0 - srcPremul.a) * accum.rgb;
+        float outAlpha = srcPremul.a + accum.a * (1.0 - srcPremul.a);
+        accum = vec4(outRGB, outAlpha);
+    }
+
+    imageStore(uOutFlattenedTile, pixelCoord, accum);
+}

@@ -23,6 +23,8 @@ public:
 
     bool hasForeignQueueFamily = false;
     bool hasDescriptorIndexing = false;
+    // Extension plus partially-bound and non-uniform sampled-image indexing.
+    bool bindlessCompositeReady = false;
     std::string gpuName = "Uninitialized";
 
     // Dynamically loaded extension function pointers
