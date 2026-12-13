@@ -1,6 +1,7 @@
 package com.artistso.kravation.ui
 
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
@@ -14,10 +15,19 @@ import kotlin.math.min
 val HiveGold = Color(0xFFFFC857)
 val HiveAmber = Color(0xFFCC912A)
 val HiveInk = Color(0xFF111210)
-val HiveSurface = Color(0xF21E201C)
+val HiveSurface = Color(0xFA1C1E1B)
+val HiveRaised = Color(0xFF292B26)
+val HiveSelected = Color(0xFF57441F)
+val HiveOnGold = Color(0xFF261C0D)
 val HiveLine = Color(0x58D6AC56)
 val HiveText = Color(0xFFFFF3D7)
-val HiveMuted = Color(0xFFBFB49B)
+val HiveMuted = Color(0xFFCCC0A8)
+
+// Subtle material light, kept on chrome only; artwork is never tinted or patterned.
+val HivePanelTop = Color(0xFA292A24)
+val HivePanelBrush = Brush.verticalGradient(listOf(HivePanelTop, HiveSurface))
+val HiveGalleryBrush = Brush.verticalGradient(listOf(Color(0xFF24231B), HiveInk, HiveInk))
+val HiveGoldBrush = Brush.verticalGradient(listOf(Color(0xFFFFD981), HiveGold, Color(0xFFE5A931)))
 
 /** A softly rounded, flat-topped honeycomb cell. */
 object HiveCellShape : Shape {

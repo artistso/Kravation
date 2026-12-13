@@ -27,6 +27,9 @@ import com.artistso.kravation.ui.HiveCellShape
 import com.artistso.kravation.ui.HiveGold
 import com.artistso.kravation.ui.HiveMuted
 import com.artistso.kravation.ui.HiveLine
+import com.artistso.kravation.ui.HiveRaised
+import com.artistso.kravation.ui.HiveOnGold
+import com.artistso.kravation.ui.HiveText
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -277,14 +280,14 @@ private fun FxChip(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .clip(HiveCellShape)
-            .background(if (selected) PanelAccent else Color(0xFF252831))
+            .background(if (selected) PanelAccent else HiveRaised)
             .border(1.dp, if (selected) PanelAccent else PanelLine, HiveCellShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Text(
             text = label,
-            color = if (selected) Color(0xFF251712) else Color.White,
+            color = if (selected) HiveOnGold else HiveText,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
@@ -314,9 +317,9 @@ private fun FxSlider(
             onValueChange = onChange,
             valueRange = min..max,
             colors = SliderDefaults.colors(
-                thumbColor = Color.White,
+                thumbColor = PanelAccent,
                 activeTrackColor = PanelAccent,
-                inactiveTrackColor = Color(0xFF343844),
+                inactiveTrackColor = Color(0xFF5A5548),
             ),
         )
     }

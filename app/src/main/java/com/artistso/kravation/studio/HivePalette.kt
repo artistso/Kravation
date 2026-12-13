@@ -1,6 +1,8 @@
 package com.artistso.kravation.studio
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Brush
@@ -24,6 +27,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,8 +54,11 @@ import androidx.compose.ui.unit.sp
 import com.artistso.kravation.ui.HiveCellShape
 import com.artistso.kravation.ui.HiveGold
 import com.artistso.kravation.ui.HiveLine
-import com.artistso.kravation.ui.HiveSurface
 import com.artistso.kravation.ui.HiveText
+import com.artistso.kravation.ui.HiveGoldBrush
+import com.artistso.kravation.ui.HiveOnGold
+import com.artistso.kravation.ui.HiveRaised
+import com.artistso.kravation.ui.HiveSelected
 import kotlin.math.roundToInt
 import kotlin.math.hypot
 
@@ -76,6 +85,7 @@ fun HivePalette(
     val move by rememberUpdatedState(onMove)
     val moveEnd by rememberUpdatedState(onMoveEnd)
     val choose by rememberUpdatedState(onChoose)
+    var pressedTarget by remember { mutableStateOf<String?>(null) }
     val width = if (expanded) 165.dp else 66.dp
     val height = if (expanded) 174.dp else 58.dp
     val localCenter = if (expanded) Offset(cellWidthPx * 1.25f, cellHeightPx * 1.5f)
@@ -95,35 +105,41 @@ fun HivePalette(
                     val start = down.position
                     val center = isCenter(start)
                     val choice = if (center) null else findCell(start)
-                    down.consume()
-                    var moved = false
-                    var cancelled = false
-                    var total = Offset.Zero
-                    var dragging = false
-                    do {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id }
-                        if (event.changes.any { it.id != down.id && it.pressed }) cancelled = true
-                        if (change == null || change.isConsumed) {
-                            cancelled = true
-                            break
-                        }
-                        val delta = change.positionChange()
-                        total += delta
-                        if (!moved && hypot(total.x, total.y) > viewConfiguration.touchSlop) {
-                            moved = true
-                            if (center && !cancelled) {
-                                dragging = true
-                                move(total.x, total.y)
+                    pressedTarget = if (center) "center" else choice?.name
+                    try {
+                        down.consume()
+                        var moved = false
+                        var cancelled = false
+                        var total = Offset.Zero
+                        var dragging = false
+                        do {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (event.changes.any { it.id != down.id && it.pressed }) cancelled = true
+                            if (change == null || change.isConsumed) {
+                                cancelled = true
+                                break
                             }
-                        } else if (dragging && !cancelled) {
-                            move(delta.x, delta.y)
+                            val delta = change.positionChange()
+                            total += delta
+                            if (!moved && hypot(total.x, total.y) > viewConfiguration.touchSlop) {
+                                moved = true
+                                pressedTarget = null
+                                if (center && !cancelled) {
+                                    dragging = true
+                                    move(total.x, total.y)
+                                }
+                            } else if (dragging && !cancelled) {
+                                move(delta.x, delta.y)
+                            }
+                            change.consume()
+                        } while (change.pressed)
+                        if (dragging) moveEnd()
+                        if (!moved && !cancelled) {
+                            if (center) toggle() else choice?.let { choose(it) }
                         }
-                        change.consume()
-                    } while (change.pressed)
-                    if (dragging) moveEnd()
-                    if (!moved && !cancelled) {
-                        if (center) toggle() else choice?.let { choose(it) }
+                    } finally {
+                        pressedTarget = null
                     }
                 }
             },
@@ -141,13 +157,16 @@ fun HivePalette(
                 HiveCell(item.label, item.icon,
                     selected = (item.choice == HiveChoice.Brush && brushSelected) || (item.choice == HiveChoice.Eraser && eraserSelected),
                     swatch = if (item.choice == HiveChoice.Color) color else null,
+                    pressed = pressedTarget == item.choice.name,
                     onClick = { choose(item.choice) })
             }
         }
         Box(
             modifier = Modifier.offset { IntOffset((localCenter.x - cellWidthPx / 2f).roundToInt(), (localCenter.y - cellHeightPx / 2f).roundToInt()) }
-                .size(66.dp, 58.dp).clip(HiveCellShape).background(HiveGold).border(1.dp, HiveText, HiveCellShape)
-                 .semantics {
+                .size(66.dp, 58.dp).clip(HiveCellShape).background(HiveGoldBrush)
+                .background(if (pressedTarget == "center") Color(0x35261C0D) else Color.Transparent)
+                .border(1.dp, HiveText.copy(alpha = 0.85f), HiveCellShape)
+                .semantics {
                     contentDescription = if (expanded) "Collapse palette" else "Expand palette"
                     role = Role.Button
                     onClick { toggle(); true }
@@ -161,24 +180,37 @@ fun HivePalette(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Text(if (expanded) "×" else "K", color = Color(0xFF241A0A), fontSize = if (expanded) 27.sp else 22.sp,
+            Text(if (expanded) "×" else "K", color = HiveOnGold, fontSize = if (expanded) 27.sp else 22.sp,
                 fontWeight = FontWeight.Black, lineHeight = 28.sp)
         }
     }
 }
 
 @Composable
-private fun HiveCell(label: String, icon: ImageVector, selected: Boolean, swatch: Color?, onClick: () -> Unit) {
+private fun HiveCell(label: String, icon: ImageVector, selected: Boolean, swatch: Color?, pressed: Boolean, onClick: () -> Unit) {
+    val fill by animateColorAsState(
+        targetValue = if (pressed) Color(0xFF765922) else if (selected) HiveSelected else HiveRaised,
+        animationSpec = tween(120), label = "hive cell fill",
+    )
+    val outline by animateColorAsState(
+        targetValue = if (pressed || selected) HiveGold else HiveLine,
+        animationSpec = tween(120), label = "hive cell outline",
+    )
     Box(
         modifier = Modifier.size(66.dp, 58.dp).clip(HiveCellShape)
-            .background(if (selected) Color(0xFF5A4520) else HiveSurface)
-            .border(1.dp, if (selected) HiveGold else HiveLine, HiveCellShape)
+            .background(fill)
+            .border(1.dp, outline, HiveCellShape)
             .semantics { contentDescription = label; role = Role.Button; this.selected = selected; onClick { onClick(); true } },
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(icon, contentDescription = null, tint = swatch ?: if (selected) HiveGold else HiveText, modifier = Modifier.size(18.dp))
-            Text(label, color = HiveText, fontSize = 9.sp, lineHeight = 11.sp, fontWeight = FontWeight.Medium)
+            Icon(icon, contentDescription = null, tint = if (selected) HiveGold else HiveText, modifier = Modifier.size(18.dp))
+            Text(label, color = HiveText, fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+        if (swatch != null) {
+            Box(Modifier.align(Alignment.TopEnd).offset(x = (-13).dp, y = 8.dp)
+                .size(9.dp).clip(CircleShape).background(swatch)
+                .border(1.dp, HiveText, CircleShape))
         }
     }
 }

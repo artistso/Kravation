@@ -19,6 +19,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeGestures
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -61,6 +66,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -68,17 +74,20 @@ import com.artistso.kravation.bridge.NativeRendererBridge
 import com.artistso.kravation.ui.HiveCellShape
 import com.artistso.kravation.ui.HivePanelShape
 import com.artistso.kravation.ui.HiveGold
-import com.artistso.kravation.ui.HiveInk
 import com.artistso.kravation.ui.HiveLine
 import com.artistso.kravation.ui.HiveMuted
 import com.artistso.kravation.ui.HiveText
+import com.artistso.kravation.ui.HiveGalleryBrush
+import com.artistso.kravation.ui.HiveGoldBrush
+import com.artistso.kravation.ui.HiveOnGold
+import com.artistso.kravation.ui.HivePanelBrush
+import com.artistso.kravation.ui.HiveRaised
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-private val Ink = HiveInk
 private val Glass = Color(0xFF1E201C)
 private val Line = HiveLine
 private val Accent = HiveGold
@@ -128,27 +137,29 @@ fun GalleryBrowserScreen(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Ink)) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(HiveGalleryBrush)
+        .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.safeGestures))) {
         val compact = maxWidth < 520.dp
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = if (compact) 18.dp else 32.dp, vertical = 20.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier.size(42.dp).clip(HiveCellShape).background(Accent),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("K", color = Color(0xFF221713), fontWeight = FontWeight.Black, fontSize = 23.sp)
+            if (compact) {
+                GalleryBrand(compact = true)
+                Row(modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GalleryButton("Import") {
+                        importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "image/png", "image/jpeg"))
+                    }
+                    GalleryButton("+ New", filled = true) { wizardOpen = true }
                 }
-                Column(modifier = Modifier.padding(start = 10.dp)) {
-                    Text("KRAVATION", color = PaperText, fontSize = if (compact) 16.sp else 19.sp,
-                        fontWeight = FontWeight.Black, letterSpacing = 1.5.sp, lineHeight = 20.sp)
-                    Text("CREATIVE WORKSPACE", color = Muted, fontSize = 9.sp, letterSpacing = 1.1.sp, lineHeight = 12.sp)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    GalleryBrand(compact = false)
+                    Spacer(Modifier.weight(1f))
+                    GalleryButton("Import") {
+                        importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "image/png", "image/jpeg"))
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    GalleryButton("+ New canvas", filled = true) { wizardOpen = true }
                 }
-                Spacer(Modifier.weight(1f))
-                GalleryButton("Import") {
-                    importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "image/png", "image/jpeg"))
-                }
-                Spacer(Modifier.size(8.dp))
-                GalleryButton(if (compact) "+ New" else "+ New canvas", filled = true) { wizardOpen = true }
             }
             Box(Modifier.padding(top = 20.dp).fillMaxWidth().height(1.dp).background(Line))
             Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 16.dp)) {
@@ -166,7 +177,7 @@ fun GalleryBrowserScreen(
             if (projects.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(bottom = 24.dp)
-                        .clip(HivePanelShape).background(Glass)
+                        .clip(HivePanelShape).background(HivePanelBrush)
                         .border(1.dp, Line, HivePanelShape),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -256,6 +267,24 @@ fun GalleryBrowserScreen(
 }
 
 @Composable
+private fun GalleryBrand(compact: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier.size(42.dp).clip(HiveCellShape).background(HiveGoldBrush)
+                .border(1.dp, HiveText.copy(alpha = 0.8f), HiveCellShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("K", color = HiveOnGold, fontWeight = FontWeight.Black, fontSize = 23.sp)
+        }
+        Column(modifier = Modifier.padding(start = 10.dp)) {
+            Text("KRAVATION", color = PaperText, fontSize = if (compact) 16.sp else 19.sp,
+                fontWeight = FontWeight.Black, letterSpacing = 1.5.sp, lineHeight = 20.sp)
+            Text("CREATIVE WORKSPACE", color = Muted, fontSize = 10.sp, letterSpacing = 1.sp, lineHeight = 13.sp)
+        }
+    }
+}
+
+@Composable
 private fun ProjectCard(
     project: GalleryProject,
     onOpen: () -> Unit,
@@ -271,7 +300,7 @@ private fun ProjectCard(
     Column(
         modifier = Modifier
             .clip(HivePanelShape)
-            .background(Glass)
+            .background(HivePanelBrush)
             .border(1.dp, Line, HivePanelShape)
             .clickable(onClick = onOpen)
             .padding(10.dp),
@@ -303,7 +332,8 @@ private fun ProjectCard(
                     modifier = Modifier.weight(1f),
                 )
             } else {
-                Text(manifest.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                Text(manifest.title, color = PaperText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             }
             Box {
                 Text(
@@ -438,12 +468,12 @@ private fun NumberField(label: String, value: String, modifier: Modifier, onChan
 private fun GalleryButton(label: String, filled: Boolean = false, onClick: () -> Unit) {
     Text(
         text = label,
-        color = if (filled) Color(0xFF251712) else PaperText,
+        color = if (filled) HiveOnGold else PaperText,
         fontSize = 13.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .clip(HiveCellShape)
-            .background(if (filled) Accent else Color(0x12FFFFFF))
+            .background(if (filled) Accent else HiveRaised)
             .border(1.dp, if (filled) Accent else Line, HiveCellShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 9.dp),

@@ -107,10 +107,12 @@ import com.artistso.kravation.input.LowLatencyCanvasView
 import com.artistso.kravation.ui.HiveCellShape
 import com.artistso.kravation.ui.HivePanelShape
 import com.artistso.kravation.ui.HiveGold
-import com.artistso.kravation.ui.HiveSurface
 import com.artistso.kravation.ui.HiveLine
 import com.artistso.kravation.ui.HiveMuted
 import com.artistso.kravation.ui.HiveText
+import com.artistso.kravation.ui.HivePanelBrush
+import com.artistso.kravation.ui.HiveRaised
+import com.artistso.kravation.ui.HiveSelected
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -119,7 +121,6 @@ import java.io.File
 import kotlin.math.atan2
 import kotlin.math.roundToInt
 
-private val Glass = HiveSurface
 private val Line = HiveLine
 private val Accent = HiveGold
 private val Muted = HiveMuted
@@ -393,8 +394,7 @@ fun ArtStudioScreen(
         )
 
         if (ui.popover == StudioPopover.Actions) {
-            Popover(panelModifier(240.dp), onClose = { ui = ui.copy(popover = null) }) {
-                PanelTitle("ACTIONS")
+            Popover(panelModifier(240.dp), title = "ACTIONS", onClose = { ui = ui.copy(popover = null) }) {
                 if (notice != null) Text(notice ?: "", color = Accent, fontSize = 11.sp)
                 ActionRow("Gallery") { leave() }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -424,8 +424,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Guides) {
-            Popover(panelModifier(260.dp), onClose = { ui = ui.copy(popover = null) }) {
-                PanelTitle("DRAWING GUIDES")
+            Popover(panelModifier(260.dp), title = "DRAWING GUIDES", onClose = { ui = ui.copy(popover = null) }) {
                 GuidesPanel(
                     quickShapeEnabled = ui.quickShapeEnabled,
                     guideMode = ui.guideMode,
@@ -441,8 +440,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Adjustments) {
-            Popover(panelModifier(296.dp), onClose = { closeEffectSession(commit = false) }) {
-                PanelTitle("ADJUSTMENTS")
+            Popover(panelModifier(296.dp), title = "ADJUSTMENTS", onClose = { closeEffectSession(commit = false) }) {
                 AdjustmentsPanel(
                     draft = ui.filter,
                     onUpdate = { next ->
@@ -461,8 +459,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Brush) {
-            Popover(panelModifier(280.dp), onClose = { ui = ui.copy(popover = null) }) {
-                PanelTitle("BRUSH STUDIO")
+            Popover(panelModifier(280.dp), title = "BRUSH STUDIO", onClose = { ui = ui.copy(popover = null) }) {
                 Text("Size  ${ui.sizePx.roundToInt()} px", color = Muted, fontSize = 11.sp)
                 Slider(value = CanvasUiState.sizeToSlider(ui.sizePx),
                     onValueChange = { ui = ui.copy(sizePx = CanvasUiState.sliderToSize(it)) }, colors = sliderColors())
@@ -527,8 +524,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Layers) {
-            Popover(panelModifier(300.dp), onClose = { ui = ui.copy(popover = null) }) {
-                PanelTitle("LAYERS")
+            Popover(panelModifier(300.dp), title = "LAYERS", onClose = { ui = ui.copy(popover = null) }) {
                 LayersEditor(
                     layers = layers,
                     names = names,
@@ -541,8 +537,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Color) {
-            Popover(panelModifier(280.dp), onClose = { ui = ui.copy(popover = null) }) {
-                PanelTitle("COLOR")
+            Popover(panelModifier(280.dp), title = "COLOR", onClose = { ui = ui.copy(popover = null) }) {
                 ColorEditor(color = ui.color, recent = ui.recentColors) { ui = ui.withColor(it) }
             }
         }
@@ -552,32 +547,28 @@ fun ArtStudioScreen(
     }
 }
 
-@Composable
-private fun PanelTitle(title: String) {
-    Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-        Text(title, color = TextBright, fontSize = 11.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold)
-        Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(1.dp).background(Line))
-    }
-}
-
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun Popover(modifier: Modifier, onClose: () -> Unit, content: @Composable () -> Unit) {
+private fun Popover(modifier: Modifier, title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     Box(
         modifier = modifier
             .clip(HivePanelShape)
-            .background(Glass)
+            .background(HivePanelBrush)
             .border(1.dp, Line, HivePanelShape),
     ) {
         Box(Modifier.matchParentSize().pointerInteropFilter { true })
-        Column(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp).verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onClose) { Text("Close", color = Accent) }
+        Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(title, color = Accent, fontSize = 11.sp, letterSpacing = 1.2.sp,
+                    fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(onClick = onClose) { Text("Close", color = TextBright, fontSize = 12.sp) }
             }
-            content()
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Line))
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()).padding(top = 12.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) { content() }
         }
     }
 }
@@ -586,12 +577,12 @@ private fun Popover(modifier: Modifier, onClose: () -> Unit, content: @Composabl
 private fun StudioChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Text(
         text = label,
-        color = Color.White,
+        color = TextBright,
         fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .clip(HiveCellShape)
-            .background(if (selected) Color(0x38FFC857) else Color(0x12FFFFFF))
+            .background(if (selected) HiveSelected else HiveRaised)
             .border(1.dp, if (selected) Accent else Line, HiveCellShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -651,7 +642,7 @@ private fun LayersEditor(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
-                .background(if (layer.selected) Color(0x28FFC857) else Color(0x0AFFFFFF))
+                .background(if (layer.selected) HiveSelected else HiveRaised)
                 .padding(horizontal = 8.dp, vertical = 7.dp),
         ) {
             Text(if (layer.visible) "●" else "○", color = if (layer.visible) Accent else Muted, modifier = Modifier.clickable {

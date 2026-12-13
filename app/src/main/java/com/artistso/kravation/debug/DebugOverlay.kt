@@ -1,6 +1,7 @@
 package com.artistso.kravation.debug
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.artistso.kravation.bridge.NativeRendererBridge
+import com.artistso.kravation.ui.HiveGold
+import com.artistso.kravation.ui.HiveLine
+import com.artistso.kravation.ui.HiveMuted
+import com.artistso.kravation.ui.HiveOnGold
+import com.artistso.kravation.ui.HivePanelBrush
+import com.artistso.kravation.ui.HivePanelShape
+import com.artistso.kravation.ui.HiveRaised
+import com.artistso.kravation.ui.HiveText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -83,8 +92,9 @@ fun DebugOverlay(
             .padding(10.dp)
             .width(420.dp)
             .fillMaxHeight(0.84f)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xF014171E)),
+            .clip(HivePanelShape)
+            .background(HivePanelBrush)
+            .border(1.dp, HiveLine, HivePanelShape),
     ) {
         Box(
             modifier = Modifier
@@ -100,7 +110,7 @@ fun DebugOverlay(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(
                     text = "Diagnostics",
-                    color = Color(0xFFE8EEF8),
+                    color = HiveText,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -108,7 +118,7 @@ fun DebugOverlay(
             }
             Text(
                 text = summaryText(header, engineSnapshot),
-                color = Color(0xFFB7C3D6),
+                color = HiveMuted,
                 fontSize = 10.sp,
                 lineHeight = 13.sp,
                 fontFamily = FontFamily.Monospace,
@@ -208,7 +218,7 @@ fun DebugOverlay(
             }
             Text(
                 text = statusLine.ifEmpty { " " },
-                color = Color(0xFF9AA8BD),
+                color = HiveMuted,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
@@ -240,8 +250,8 @@ private fun FilterChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    tint: Color = if (selected) Color(0xFF3B82F6) else Color(0x33FFFFFF),
-    textColor: Color = Color.White,
+    tint: Color = if (selected) HiveGold else HiveRaised,
+    textColor: Color = if (selected) HiveOnGold else HiveText,
 ) {
     Text(
         text = label,
