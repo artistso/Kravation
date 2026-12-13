@@ -28,6 +28,12 @@ private:
     GLuint blitProgram_ = 0;
     GLuint blitVao_ = 0;
     GLuint blitQuadVbo_ = 0;
+    GLuint antsProgram_ = 0;
+    GLuint antsVao_ = 0;
+    GLuint antsVbo_ = 0;
+    GLint locAntsView_ = -1;
+    GLint locAntsPhase_ = -1;
+    GLint locAntsDashed_ = -1;
     GLint locBlitViewProj_ = -1;
     GLint locBlitCanvasSize_ = -1;
     GLint locBlitCanvasTex_ = -1;
@@ -114,7 +120,12 @@ public:
         uint32_t multiBufferW,
         uint32_t multiBufferH,
         const float multiViewProjMatrix[16],
-        float zoomScale
+        float zoomScale,
+        const float* antSegments,
+        int antSegmentCount,
+        float antPhase,
+        const float* guideSegments,
+        int guideSegmentCount
     );
 
     int exportCommitFenceFd();

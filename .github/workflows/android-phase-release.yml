@@ -33,6 +33,15 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Host C++ phase tests
+        run: |
+          g++ -std=c++20 -I app/src/main/cpp tests/phase5_host_test.cpp -o /tmp/phase5_host_test && /tmp/phase5_host_test
+          g++ -std=c++20 -I app/src/main/cpp tests/phase2_host_test.cpp -o /tmp/phase2_host_test && /tmp/phase2_host_test
+          g++ -std=c++20 -I app/src/main/cpp -I app/src/main/cpp/third_party/lz4 tests/phase3_host_test.cpp app/src/main/cpp/third_party/lz4/lz4.c -o /tmp/phase3_host_test && /tmp/phase3_host_test
+
+      - name: Unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build arm64-v8a debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 

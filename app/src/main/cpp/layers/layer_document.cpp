@@ -2,6 +2,7 @@
 
 #include "core/vulkan_context.h"
 #include "interop/ahb_interop.h"
+#include "selection/sparse_mask_layer.h"
 
 #include <android/asset_manager.h>
 #include <android/log.h>
@@ -53,8 +54,9 @@ struct CommitPush {
     uint32_t alphaLock;
     float opacity;
     uint32_t eraser;
+    uint32_t useSelection;
 };
-static_assert(sizeof(CommitPush) == 28, "CommitPush must match stroke_commit.comp");
+static_assert(sizeof(CommitPush) == 32, "CommitPush must match stroke_commit.comp");
 
 struct CompositePush {
     uint32_t blobIndex;
@@ -248,6 +250,7 @@ void LayerDocument::shutdown() {
         layout = VK_NULL_HANDLE;
         setLayout = VK_NULL_HANDLE;
     };
+    destroyPhase5();
     destroyPipeline(commitPipe_, commitPipeLayout_, commitLayout_);
     destroyPipeline(bindlessPipe_, bindlessPipeLayout_, bindlessLayout_);
     destroyPipeline(fallbackPipe_, fallbackPipeLayout_, fallbackLayout_);
@@ -465,13 +468,14 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
         return false;
     }
 
-    VkDescriptorSetLayoutBinding commitBindings[2] = {
+    VkDescriptorSetLayoutBinding commitBindings[3] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo commitSetInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2,
+        .bindingCount = 3,
         .pBindings = commitBindings,
     };
     if (vkCreateDescriptorSetLayout(device, &commitSetInfo, nullptr, &commitLayout_) != VK_SUCCESS) {
@@ -569,6 +573,10 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
     if (!useBindless_) {
         LOGI("Using fallback layer compositor");
     }
+    if (!createPhase5Pipelines(assets)) {
+        LOGE("Phase 5 selection image failed");
+        return false;
+    }
     return true;
 }
 
@@ -629,6 +637,7 @@ void LayerDocument::beginGpu(VulkanContext& vk) {
     if (descPool_ != VK_NULL_HANDLE) {
         vkResetDescriptorPool(vk.device, descPool_, 0);
     }
+    maskCursor_ = 0;
 }
 
 void LayerDocument::drainPrunes() {
@@ -1206,6 +1215,10 @@ int LayerDocument::commitStroke(
             for (int32_t tx = tiles.minTx; tx <= tiles.maxTx; ++tx) {
                 PlannedTile item;
                 item.coord = {tx, ty};
+                if (strokeSelection_ != nullptr && strokeSelection_->active() &&
+                    !strokeSelection_->tileIntersects(item.coord)) {
+                    continue;
+                }
                 auto it = layer->tiles.find(item.coord);
                 if (it == layer->tiles.end()) {
                     if (layer->alphaLock) continue;
@@ -1311,18 +1324,24 @@ int LayerDocument::commitStroke(
 
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, commitPipe_);
         for (const PlannedTile& item : batch) {
+            uint32_t useSelection = 0;
+            VkImageView selectionView = selectionViewFor(cmd_, item.coord, useSelection);
+            if (selectionView == VK_NULL_HANDLE) continue;
             VkDescriptorSet set = allocateSet(commitLayout_);
             if (set == VK_NULL_HANDLE) {
                 continue;
             }
             VkDescriptorImageInfo tileInfo = {VK_NULL_HANDLE, item.handle.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo strokeInfo = {sampler_, stroke.vkImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet writes[2] = {};
+            VkDescriptorImageInfo selectionInfo = {sampler_, selectionView, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet writes[3] = {};
             writes[0] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
                          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &tileInfo};
             writes[1] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
                          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &strokeInfo};
-            vkUpdateDescriptorSets(vk.device, 2, writes, 0, nullptr);
+            writes[2] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2,
+                         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &selectionInfo};
+            vkUpdateDescriptorSets(vk.device, 3, writes, 0, nullptr);
             vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, commitPipeLayout_, 0, 1, &set, 0, nullptr);
             CommitPush push{
                 item.coord.tx * static_cast<int32_t>(TILE_SIZE),
@@ -1332,6 +1351,7 @@ int LayerDocument::commitStroke(
                 layer->alphaLock ? 1u : 0u,
                 opacity,
                 eraseStrokes_ ? 1u : 0u,
+                useSelection,
             };
             vkCmdPushConstants(cmd_, commitPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
             vkCmdDispatch(cmd_, 32, 32, 1);

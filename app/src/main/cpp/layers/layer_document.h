@@ -15,8 +15,30 @@
 #include <vector>
 
 class VulkanContext;
+class SparseMaskLayer;
 struct SharedStrokeSurface;
 struct AAssetManager;
+
+struct AdjustmentDispatch {
+    uint32_t mode = 0;
+    float hueDeg = 0.f;
+    float saturation = 0.f;
+    float brightness = 0.f;
+    float curveShadows = 0.f;
+    float curveMids = 0.f;
+    float curveHighlights = 0.f;
+    float chromaPx = 0.f;
+    float halftoneCell = 6.f;
+};
+
+struct LiquifyDispatch {
+    uint32_t gridW = 0;
+    uint32_t gridH = 0;
+    float originX = 0.f;
+    float originY = 0.f;
+    float cell = 16.f;
+    const float* verts = nullptr; // vec4 x, y, restX, restY
+};
 
 // Sparse layer stack, LZ4 undo ring, and the stroke-commit / tile-composite
 // submits. Public methods run on the GL thread except setAvailMem, which is
@@ -81,6 +103,46 @@ public:
     bool sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const;
     void setErasing(bool erasing) { eraseStrokes_ = erasing; }
     bool erasing() const { return eraseStrokes_; }
+    void setStrokeSelection(const SparseMaskLayer* mask) { strokeSelection_ = mask; }
+    uint32_t canvasWidth() const { return canvasW_; }
+    uint32_t canvasHeight() const { return canvasH_; }
+    uint32_t selectedId() const {
+        return selected_ < layers_.size() ? layers_[selected_].layerId : 0;
+    }
+    bool adjustmentsReady() const { return adjustReady_; }
+    bool blurReady() const { return blurReady_; }
+    bool liquifyReady() const { return liquifyReady_; }
+
+    bool readExistingTiles(VulkanContext& vk, uint32_t layerId, std::vector<TileCoord>& coords, std::vector<uint8_t>& bytes);
+    bool uploadTiles(VulkanContext& vk, uint32_t layerId, const std::vector<TileCoord>& coords, const uint8_t* packed);
+    void discardTiles(VulkanContext& vk, uint32_t layerId, const std::vector<TileCoord>& coords);
+    bool commitTileUndo(
+        uint32_t layerId,
+        const std::vector<TileCoord>& coords,
+        const std::vector<uint8_t>& before,
+        const std::vector<char>& existedBefore,
+        const std::vector<uint8_t>& after
+    );
+    bool dispatchAdjustments(
+        VulkanContext& vk,
+        uint32_t layerId,
+        const AdjustmentDispatch& params,
+        const std::vector<TileCoord>& coords
+    );
+    bool dispatchBlur(
+        VulkanContext& vk,
+        uint32_t layerId,
+        const std::vector<TileCoord>& coords,
+        const uint8_t* originals,
+        int radius,
+        float sigma
+    );
+    bool dispatchLiquify(
+        VulkanContext& vk,
+        uint32_t layerId,
+        const LiquifyDispatch& mesh,
+        const std::vector<TileCoord>& coords
+    );
     void backgroundLinear(float out[4]) const {
         out[0] = bgR_;
         out[1] = bgG_;
@@ -138,8 +200,14 @@ private:
     };
 
     bool createPipelines(AAssetManager* assets);
+    bool createPhase5Pipelines(AAssetManager* assets);
+    void destroyPhase5();
+    bool createFormatted(GpuImage& image, VkFormat format, uint32_t width, uint32_t height, VkImageUsageFlags usage);
     bool createScratch(GpuImage& image, VkImageUsageFlags usage);
     void destroyImage(GpuImage& image);
+    bool submitAndWait(VulkanContext& vk);
+    VkImageView selectionViewFor(VkCommandBuffer cmd, TileCoord coord, uint32_t& useSelection);
+    VkImageView neighborView(const SparseRasterLayer& layer, TileCoord coord) const;
     void beginGpu(VulkanContext& vk);
     void drainPrunes();
     void workerMain();
@@ -244,4 +312,31 @@ private:
     std::vector<PruneRequest> prunes_;
     bool stopping_ = false;
     std::thread worker_;
+
+    const SparseMaskLayer* strokeSelection_ = nullptr;
+    bool adjustReady_ = false;
+    bool blurReady_ = false;
+    bool liquifyReady_ = false;
+    GpuImage selectionTile_;
+    GpuImage selectionOne_;
+    GpuImage selectionNone_;
+    GpuImage transparentOne_;
+    GpuImage holdTile_;
+    VkBuffer maskStagingBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory maskStagingMemory_ = VK_NULL_HANDLE;
+    uint8_t* maskStaging_ = nullptr;
+    size_t maskStagingCapacity_ = 0;
+    size_t maskCursor_ = 0;
+    VkBuffer meshBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory meshMemory_ = VK_NULL_HANDLE;
+    void* meshMapped_ = nullptr;
+    VkDescriptorSetLayout adjustLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout adjustPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline adjustPipe_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout blurLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout blurPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline blurPipe_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout liquifyLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout liquifyPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline liquifyPipe_ = VK_NULL_HANDLE;
 };

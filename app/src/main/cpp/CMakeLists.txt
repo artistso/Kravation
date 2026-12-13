@@ -14,6 +14,8 @@ add_library(artengine_native SHARED
     gles/gles_stroke_renderer.cpp
     layers/vulkan_tile_pool.cpp
     layers/layer_document.cpp
+    layers/phase5_ops.cpp
+    phase5/phase5_session.cpp
     storage/document_serializer.cpp
     third_party/lz4/lz4.c
     third_party/miniz/miniz.c
