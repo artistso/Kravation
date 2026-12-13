@@ -74,6 +74,11 @@ data class CanvasUiState(
         Color(0xFF2F6B4F),
     ),
     val presetName: String = "Technical Pen",
+    val shapeId: Int = 0,
+    val grainId: Int = 0,
+    val grainScale: Float = 2.2f,
+    val grainBlend: Float = 0f,
+    val followAngle: Boolean = true,
     val popover: StudioPopover? = null,
     val eyedropperArmed: Boolean = false,
     val debugOpen: Boolean = false,
@@ -82,6 +87,15 @@ data class CanvasUiState(
     val effectActive: Boolean = false,
     val filter: FilterDraft = FilterDraft(),
 ) {
+    fun brushSlot() = BrushSlot(sizePx, opacity, spacing, hardness, pressure, shapeId, grainId, grainScale, grainBlend, followAngle)
+
+    fun withBrushSlot(slot: BrushSlot): CanvasUiState = copy(
+        sizePx = slot.size, opacity = slot.opacity, spacing = slot.spacing,
+        hardness = slot.hardness, pressure = slot.pressure, shapeId = slot.shape,
+        grainId = slot.grain, grainScale = slot.grainScale, grainBlend = slot.grainBlend,
+        followAngle = slot.followsAngle, presetName = "Custom", tool = StudioTool.Brush,
+    )
+
     fun withColor(next: Color): CanvasUiState {
         val recent = listOf(next) + recentColors.filter { it != next }
         return copy(color = next, recentColors = recent.take(8))

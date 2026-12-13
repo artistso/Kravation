@@ -96,6 +96,9 @@ fun ArtStudioScreen(
     var redoCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
     var viewportTick by remember { mutableIntStateOf(0) }
+    val brushPrefs = remember(context) { context.getSharedPreferences("brush_slots", android.content.Context.MODE_PRIVATE) }
+    var brushSlots by remember { mutableStateOf((0 until 4).map { BrushSlot.decode(brushPrefs.getString("slot_$it", null)) }) }
+    var selectedBrushSlot by remember { mutableIntStateOf(0) }
     val guideMatrix = remember { FloatArray(9) { if (it == 0 || it == 4 || it == 8) 1f else 0f } }
 
     fun pushFilterPreview(draft: FilterDraft) {
@@ -185,8 +188,8 @@ fun ArtStudioScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(ui.tool, ui.sizePx, ui.opacity, ui.spacing, ui.hardness, ui.pressure, ui.color, ui.presetName) {
-        val preset = CanvasUiState.presets.firstOrNull { it.name == ui.presetName } ?: CanvasUiState.presets.first()
+    LaunchedEffect(ui.tool, ui.sizePx, ui.opacity, ui.spacing, ui.hardness, ui.pressure, ui.color,
+        ui.shapeId, ui.grainId, ui.grainScale, ui.grainBlend, ui.followAngle) {
         val curves = FloatArray(8)
         val response = ui.pressure.coerceIn(0f, 1f)
         val sizeCurve = floatArrayOf(1f - response * 0.8f, 0.45f, 0.78f, 1f)
@@ -196,14 +199,14 @@ fun ArtStudioScreen(
         nativeBridge.applyBrushPreset(
             baseRadiusPx = ui.sizePx,
             spacingRatio = ui.spacing,
-            grainScale = preset.grainScale,
+            grainScale = ui.grainScale,
             grainTexturized = ui.hardness < 0.97f,
-            followStrokeAngle = preset.followAngle,
+            followStrokeAngle = ui.followAngle,
             pressureCurves = curves,
             grainContrast = (1f - ui.hardness) * 1.7f,
-            grainBlend = preset.grainBlend,
-            shapeId = preset.shapeId,
-            grainId = preset.grainId,
+            grainBlend = ui.grainBlend,
+            shapeId = ui.shapeId,
+            grainId = ui.grainId,
             srgbR = ui.color.red,
             srgbG = ui.color.green,
             srgbB = ui.color.blue,
@@ -420,6 +423,11 @@ fun ArtStudioScreen(
                             presetName = preset.name,
                             spacing = preset.spacing,
                             hardness = preset.hardness,
+                            shapeId = preset.shapeId,
+                            grainId = preset.grainId,
+                            grainScale = preset.grainScale,
+                            grainBlend = preset.grainBlend,
+                            followAngle = preset.followAngle,
                             tool = StudioTool.Brush,
                         )
                     }
@@ -427,6 +435,43 @@ fun ArtStudioScreen(
                 LabeledSlider("Spacing", ui.spacing, 0.02f, 0.4f) { ui = ui.copy(spacing = it) }
                 LabeledSlider("Hardness", ui.hardness, 0f, 1f) { ui = ui.copy(hardness = it) }
                 LabeledSlider("Pressure", ui.pressure, 0f, 1f) { ui = ui.copy(pressure = it) }
+                Text("Tip", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("Round", "Soft", "Rough").forEachIndexed { index, label ->
+                        StudioChip(label, ui.shapeId == index) { ui = ui.copy(shapeId = index, presetName = "Custom") }
+                    }
+                }
+                Text("Grain", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("Paper", "Tooth").forEachIndexed { index, label ->
+                        StudioChip(label, ui.grainId == index) { ui = ui.copy(grainId = index, presetName = "Custom") }
+                    }
+                    StudioChip("Follow", ui.followAngle) { ui = ui.copy(followAngle = !ui.followAngle, presetName = "Custom") }
+                }
+                LabeledSlider("Grain scale", ui.grainScale, 0.2f, 4f) { ui = ui.copy(grainScale = it, presetName = "Custom") }
+                LabeledSlider("Grain blend", ui.grainBlend, 0f, 1f) { ui = ui.copy(grainBlend = it, presetName = "Custom") }
+                Text("Brush slots", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    brushSlots.forEachIndexed { index, slot ->
+                        StudioChip("${index + 1}${if (slot != null) " •" else ""}", selectedBrushSlot == index) {
+                            selectedBrushSlot = index
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioChip("Save", false) {
+                        val slot = ui.brushSlot()
+                        brushPrefs.edit().putString("slot_$selectedBrushSlot", slot.encode()).apply()
+                        brushSlots = brushSlots.toMutableList().also { it[selectedBrushSlot] = slot }
+                    }
+                    if (brushSlots[selectedBrushSlot] != null) {
+                        StudioChip("Load", false) { brushSlots[selectedBrushSlot]?.let { ui = ui.withBrushSlot(it) } }
+                        StudioChip("Clear", false) {
+                            brushPrefs.edit().remove("slot_$selectedBrushSlot").apply()
+                            brushSlots = brushSlots.toMutableList().also { it[selectedBrushSlot] = null }
+                        }
+                    }
+                }
             }
         }
         if (ui.popover == StudioPopover.Layers) {
