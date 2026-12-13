@@ -1,14 +1,15 @@
 #include "gles/gles_stroke_renderer.h"
 
-#include <android/log.h>
+#include "diag/diag_android.h"
+
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "GlesStrokeRenderer", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "GlesStrokeRenderer", __VA_ARGS__)
+#define LOGI(...) KLOG_I("GlesStrokeRenderer", __VA_ARGS__)
+#define LOGE(...) KLOG_E("GlesStrokeRenderer", __VA_ARGS__)
 
 #ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
 #define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144

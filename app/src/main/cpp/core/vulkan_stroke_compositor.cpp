@@ -2,12 +2,13 @@
 #include "core/vulkan_context.h"
 #include "interop/ahb_interop.h"
 
-#include <android/log.h>
+#include "diag/diag_android.h"
+
 #include <cstring>
 #include <vector>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "VulkanCompositor", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "VulkanCompositor", __VA_ARGS__)
+#define LOGI(...) KLOG_I("VulkanCompositor", __VA_ARGS__)
+#define LOGE(...) KLOG_E("VulkanCompositor", __VA_ARGS__)
 
 namespace {
 

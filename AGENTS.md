@@ -14,6 +14,11 @@
 - **Zero-GC Touch Path**: Pass stylus batches (`[x, y, pressure, tilt, orientation, isPredicted]`) from Kotlin to C++ exclusively via pre-allocated direct `ByteBuffer` / `FloatBuffer` (`GetDirectBufferAddress`).
 - **Premultiplied Linear Color**: All FBOs and `256x256` `RGBA16F` tiles use premultiplied linear alpha (`ONE, ONE_MINUS_SRC_ALPHA`).
 
+## Professional UX
+
+- **Assume professional users**: Kravation is a studio tool. Never add `Toast` popups, `Snackbar` nags, tutorial overlays, onboarding tours, coach marks, or hand-holding helper text ("how to draw", "try pinching", first-run hints) anywhere in the app. HUD controls stay terse and pro-grade.
+- **In-app diagnostics**: Log warnings, errors, and engine diagnostics to the built-in debugger (`KravationDebugger` and the native `DiagRing`) so the artist can Copy or Download a report. Do not pop messages up to the artist.
+
 ## Build, Verification & APK Delivery Gate
 1. **Shader Validation**: Validate all `.vert`, `.frag`, and `.comp` shaders with `glslangValidator` before building.
 2. **Gradle / Native Build**: Run `./gradlew assembleDebug` and fix all CMake, NDK C++20, JNI, and Kotlin errors before completing the turn.

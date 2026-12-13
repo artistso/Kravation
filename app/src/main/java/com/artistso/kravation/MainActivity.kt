@@ -40,6 +40,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.artistso.kravation.bridge.NativeRendererBridge
+import com.artistso.kravation.debug.DebugOverlay
 import com.artistso.kravation.input.LowLatencyCanvasView
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -178,6 +179,7 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
     var tileMaxY by remember { mutableIntStateOf(0) }
     var undoCount by remember { mutableIntStateOf(0) }
     var redoCount by remember { mutableIntStateOf(0) }
+    var debugOpen by remember { mutableStateOf(false) }
     val gpuBadgeText = remember(nativeBridge) { nativeBridge.getGpuStatus() }
 
     LaunchedEffect(selectedBrushIndex, selectedSwatchIndex, selectedSizeIndex, grainLocked, heightTooth) {
@@ -258,6 +260,11 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    HudChip(
+                        label = "DBG",
+                        selected = debugOpen,
+                        onClick = { debugOpen = !debugOpen }
+                    )
                     Text(
                         text = "Kravation · $gpuBadgeText",
                         color = Color(0xFFB8C2D6),
@@ -343,6 +350,13 @@ private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
                     }
                 }
             }
+        }
+
+        if (debugOpen) {
+            DebugOverlay(
+                nativeBridge = nativeBridge,
+                modifier = Modifier.align(Alignment.BottomStart),
+            )
         }
     }
 }
