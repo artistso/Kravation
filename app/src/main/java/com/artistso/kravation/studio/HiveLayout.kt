@@ -48,3 +48,24 @@ internal fun inHiveCell(dx: Float, dy: Float, width: Float, height: Float): Bool
 internal fun shouldReconnect(x: Float, y: Float, hubX: Float, hubY: Float,
                              slotX: Float, slotY: Float, radius: Float): Boolean =
     kotlin.math.hypot(x - hubX, y - hubY) <= radius || kotlin.math.hypot(x - slotX, y - slotY) <= radius
+
+internal data class HivePoint(val x: Float, val y: Float)
+
+/** Centers of the two staggered columns in a five-node comb, in local pixels. */
+internal fun quickCellCenter(index: Int, toRight: Boolean, width: Float, height: Float): HivePoint {
+    require(index in 0..4)
+    val firstColumn = index < 2
+    val xFactor = if (toRight == firstColumn) 0.5f else 1.25f
+    val yFactor = if (firstColumn) 1f + index else 0.5f + (index - 2)
+    return HivePoint(width * xFactor, height * yFactor)
+}
+
+internal fun expandedQuickCellCenter(index: Int, toRight: Boolean, width: Float, height: Float): HivePoint {
+    require(index in 0..9)
+    val point = quickCellCenter(index % 5, toRight, width, height)
+    val shift = if ((toRight && index >= 5) || (!toRight && index < 5)) width * 1.5f else 0f
+    return HivePoint(point.x + shift, point.y)
+}
+
+internal fun canSpreadQuickComb(availableSide: Float, cellWidth: Float): Boolean =
+    cellWidth > 0f && availableSide >= cellWidth * 3.5f

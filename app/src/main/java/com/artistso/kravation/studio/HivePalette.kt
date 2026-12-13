@@ -1,5 +1,7 @@
 package com.artistso.kravation.studio
 
+import android.animation.ValueAnimator
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -64,6 +66,8 @@ import com.artistso.kravation.ui.HiveRaised
 import com.artistso.kravation.ui.HiveSelected
 import kotlin.math.roundToInt
 import kotlin.math.hypot
+import kotlin.math.cos
+import kotlin.math.sin
 
 enum class HiveChoice { Brush, Eraser, Color, Layers, Effects, Actions }
 
@@ -90,7 +94,7 @@ internal fun hiveTint(choice: HiveChoice): Color = when (choice) {
 fun HivePalette(
     centerX: Float, centerY: Float, cellWidthPx: Float, cellHeightPx: Float,
     expanded: Boolean, color: Color, brushSelected: Boolean, eraserSelected: Boolean,
-    detached: Set<HiveChoice>, onDetach: (HiveChoice, Float, Float) -> Unit,
+    detached: Set<HiveChoice>, touchEffects: Boolean, onDetach: (HiveChoice, Float, Float) -> Unit,
     onToggle: () -> Unit, onMove: (Float, Float) -> Unit, onMoveEnd: () -> Unit,
     onChoose: (HiveChoice) -> Unit,
 ) {
@@ -176,6 +180,7 @@ fun HivePalette(
                     swatch = if (item.choice == HiveChoice.Color) color else null,
                     pressed = pressedTarget == item.choice.name || pressedTarget == "drag:${item.choice.name}",
                     tint = hiveTint(item.choice),
+                    touchEffects = touchEffects,
                     actions = listOf(CustomAccessibilityAction("Detach ${item.label}") { detach(item.choice, cellWidthPx * 1.5f, 0f); true }),
                     onClick = { choose(item.choice) })
             }
@@ -199,6 +204,7 @@ fun HivePalette(
                 },
             contentAlignment = Alignment.Center,
         ) {
+            HiveTouchFeedback(pressedTarget == "center", HiveOnGold, touchEffects)
             Text(if (expanded) "×" else "K", color = HiveOnGold, fontSize = if (expanded) 27.sp else 22.sp,
                 fontWeight = FontWeight.Black, lineHeight = 28.sp)
         }
@@ -207,7 +213,7 @@ fun HivePalette(
 
 @Composable
 internal fun HiveCell(label: String, icon: ImageVector, selected: Boolean, swatch: Color?, pressed: Boolean,
-                      tint: Color, actions: List<CustomAccessibilityAction> = emptyList(), onClick: () -> Unit) {
+                      tint: Color, actions: List<CustomAccessibilityAction> = emptyList(), touchEffects: Boolean = true, onClick: () -> Unit) {
     val fill by animateColorAsState(
         targetValue = if (pressed) Color(0xFF765922) else if (selected) HiveSelected else HiveRaised,
         animationSpec = tween(120), label = "hive cell fill",
@@ -223,18 +229,35 @@ internal fun HiveCell(label: String, icon: ImageVector, selected: Boolean, swatc
             .semantics { contentDescription = label; role = Role.Button; this.selected = selected; customActions = actions; onClick { onClick(); true } },
         contentAlignment = Alignment.Center,
     ) {
+        HiveTouchFeedback(pressed, tint, touchEffects)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
             Text(label, color = HiveText, fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        }
-        val ring by animateFloatAsState(if (pressed) 1f else 0f, animationSpec = tween(180), label = "cell touch ring")
-        if (ring > 0f) Canvas(Modifier.size(46.dp)) {
-            drawCircle(tint.copy(alpha = 0.5f * ring), radius = size.minDimension * (0.26f + 0.18f * ring), style = Stroke(1.5.dp.toPx()))
         }
         if (swatch != null) {
             Box(Modifier.align(Alignment.TopEnd).offset(x = (-13).dp, y = 8.dp)
                 .size(9.dp).clip(CircleShape).background(swatch)
                 .border(1.dp, HiveText, CircleShape))
+        }
+    }
+}
+
+/** A bounded, finite accent drawn only inside the control, never on the artwork. */
+@Composable
+private fun HiveTouchFeedback(pressed: Boolean, tint: Color, enabled: Boolean) {
+    // Compose animations honor the system duration scale; also omit decorative marks at zero scale.
+    val animate = remember(pressed, enabled) { enabled && ValueAnimator.areAnimatorsEnabled() }
+    val progress by animateFloatAsState(if (pressed && animate) 1f else 0f,
+        animationSpec = tween(220), label = "hive touch burst")
+    if (animate && progress > 0f) Canvas(Modifier.size(46.dp)) {
+        val radius = size.minDimension * (0.23f + 0.19f * progress)
+        drawCircle(tint.copy(alpha = 0.48f * progress), radius = radius, style = Stroke(1.25.dp.toPx()))
+        for (i in 0 until 6) {
+            val angle = (i * Math.PI / 3.0 + Math.PI / 6.0).toFloat()
+            val distance = size.minDimension * (0.18f + 0.27f * progress)
+            val point = Offset(center.x + cos(angle) * distance, center.y + sin(angle) * distance)
+            drawCircle(tint.copy(alpha = 0.7f * progress * (1f - 0.45f * progress)),
+                radius = 1.25.dp.toPx(), center = point)
         }
     }
 }

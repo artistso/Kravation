@@ -173,7 +173,9 @@ fun ArtStudioScreen(
     var hiveX by remember { mutableFloatStateOf(hivePrefs.getFloat("x", 0.13f).coerceIn(0f, 1f)) }
     var hiveY by remember { mutableFloatStateOf(hivePrefs.getFloat("y", 0.57f).coerceIn(0f, 1f)) }
     var hiveExpanded by remember { mutableStateOf(false) }
+    var hiveTouchEffects by remember { mutableStateOf(hivePrefs.getBoolean("touch_effects", true)) }
     var quickChoice by remember { mutableStateOf<HiveChoice?>(null) }
+    var quickBranch by remember { mutableStateOf(HiveBranch.Root) }
     var panelAnchor by remember { mutableStateOf<Offset?>(null) }
     val detachedCells = remember(hivePrefs) {
         mutableStateMapOf<HiveChoice, Offset>().apply {
@@ -236,7 +238,10 @@ fun ArtStudioScreen(
             ui.debugOpen -> ui = ui.copy(debugOpen = false)
             ui.effectActive -> closeEffectSession(commit = false)
             ui.popover != null -> ui = ui.copy(popover = null)
-            quickChoice != null -> quickChoice = null
+            quickChoice != null -> {
+                val parent = quickBranch.parent()
+                if (parent == null) quickChoice = null else quickBranch = parent
+            }
             else -> hiveExpanded = false
         }
     }
@@ -424,6 +429,7 @@ fun ArtStudioScreen(
             }
             hiveExpanded = false
             quickChoice = if (quickChoice == choice) null else choice
+            quickBranch = HiveBranch.Root
         }
         fun openDetails(choice: HiveChoice, effectTab: EffectPanelTab = EffectPanelTab.Hsb) {
             val anchor = cellCenter(choice)
@@ -445,7 +451,7 @@ fun ArtStudioScreen(
             expanded = hiveExpanded, color = ui.color,
             brushSelected = ui.tool == StudioTool.Brush && !ui.effectActive,
             eraserSelected = ui.tool == StudioTool.Eraser && !ui.effectActive,
-            detached = detachedCells.keys.toSet(),
+            detached = detachedCells.keys.toSet(), touchEffects = hiveTouchEffects,
             onDetach = { choice, dx, dy ->
                 val item = hiveItems.first { it.choice == choice }
                 quickChoice = null
@@ -473,6 +479,7 @@ fun ArtStudioScreen(
                     selected = !ui.effectActive && ((item.choice == HiveChoice.Brush && ui.tool == StudioTool.Brush) ||
                         (item.choice == HiveChoice.Eraser && ui.tool == StudioTool.Eraser)),
                     swatch = if (item.choice == HiveChoice.Color) ui.color else null,
+                    touchEffects = hiveTouchEffects,
                     onChoose = { openQuick(item.choice) },
                     onMove = { dx, dy ->
                         val pos = cellCenter(item.choice)
@@ -496,37 +503,101 @@ fun ArtStudioScreen(
         quickChoice?.let { choice ->
             val anchor = cellCenter(choice)
             val close = HiveQuickAction("Close", Icons.Outlined.Close) { quickChoice = null }
-            val more = HiveQuickAction("More", Icons.Outlined.MoreHoriz) { openDetails(choice) }
-            val quickActions = when (choice) {
-                HiveChoice.Brush, HiveChoice.Eraser -> listOf(
-                    HiveQuickAction("Size −", Icons.Outlined.Remove) { ui = ui.copy(sizePx = (ui.sizePx / 1.3f).coerceAtLeast(0.5f)) },
-                    HiveQuickAction("Size +", Icons.Outlined.Add) { ui = ui.copy(sizePx = (ui.sizePx * 1.3f).coerceAtMost(256f)) },
-                    HiveQuickAction("${(ui.opacity * 100).roundToInt()}%", Icons.Outlined.Tune) {
-                        ui = ui.copy(opacity = if (ui.opacity > 0.76f) 0.75f else if (ui.opacity > 0.51f) 0.5f else if (ui.opacity > 0.26f) 0.25f else 1f)
-                    }, more, close,
+            val back = HiveQuickAction("Back", Icons.Outlined.ArrowBack) { quickBranch = quickBranch.parent() ?: HiveBranch.Root }
+            val more = HiveQuickAction("More", Icons.Outlined.MoreHoriz) { quickBranch = HiveBranch.More }
+            val details = HiveQuickAction("Details", Icons.Outlined.Tune) { openDetails(choice) }
+            val selectedLayer = layers.firstOrNull { it.selected }
+            fun layerEdit(block: (LayerSnapshot) -> Unit) { selectedLayer?.let(block) }
+            fun actionsFor(branch: HiveBranch): List<HiveQuickAction> = when (branch) {
+                HiveBranch.Root -> when (choice) {
+                    HiveChoice.Brush, HiveChoice.Eraser -> listOf(
+                        HiveQuickAction("Size −", Icons.Outlined.Remove) { ui = ui.copy(sizePx = (ui.sizePx / 1.3f).coerceAtLeast(0.5f)) },
+                        HiveQuickAction("Size +", Icons.Outlined.Add) { ui = ui.copy(sizePx = (ui.sizePx * 1.3f).coerceAtMost(256f)) },
+                        HiveQuickAction("${(ui.opacity * 100).roundToInt()}%", Icons.Outlined.Tune) {
+                            ui = ui.copy(opacity = if (ui.opacity > 0.76f) 0.75f else if (ui.opacity > 0.51f) 0.5f else if (ui.opacity > 0.26f) 0.25f else 1f)
+                        }, more, close,
+                    )
+                    HiveChoice.Color -> listOf(
+                        HiveQuickAction("Recent", Icons.Outlined.Palette, swatch = ui.recentColors.getOrNull(1)) { ui.recentColors.getOrNull(1)?.let { ui = ui.withColor(it) } },
+                        HiveQuickAction("Pick", Icons.Outlined.Colorize) { ui = ui.copy(eyedropperArmed = true); quickChoice = null },
+                        HiveQuickAction("Black", Icons.Outlined.Palette, swatch = Color.Black) { ui = ui.withColor(Color.Black) }, more, close,
+                    )
+                    HiveChoice.Layers -> listOf(
+                        HiveQuickAction("Add", Icons.Outlined.Add) { canvasView?.editDocument { canvasView?.glAddLayer() } },
+                        HiveQuickAction("Copy", Icons.Outlined.ContentCopy) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glDuplicateLayer(layer.id) } } },
+                        HiveQuickAction("Visible", Icons.Outlined.Visibility, selected = selectedLayer?.visible == true) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glSetLayerVisible(layer.id, !layer.visible) } } }, more, close,
+                    )
+                    HiveChoice.Effects -> listOf(
+                        HiveQuickAction("HSB", Icons.Outlined.Tune) { openDetails(choice, EffectPanelTab.Hsb) },
+                        HiveQuickAction("Blur", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Blur) },
+                        HiveQuickAction("Liquify", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Liquify) }, more, close,
+                    )
+                    HiveChoice.Actions -> listOf(
+                        HiveQuickAction("Undo", Icons.Outlined.Undo) { canvasView?.requestUndo() },
+                        HiveQuickAction("Redo", Icons.Outlined.Redo) { canvasView?.requestRedo() },
+                        HiveQuickAction("Fit", Icons.Outlined.CenterFocusStrong) { canvasView?.fitToScreen() }, more, close,
+                    )
+                }
+                HiveBranch.More -> when (choice) {
+                    HiveChoice.Brush, HiveChoice.Eraser -> listOf(
+                        HiveQuickAction("Presets", Icons.Outlined.Brush) { quickBranch = HiveBranch.Presets },
+                        HiveQuickAction("Tip", Icons.Outlined.Brush) { quickBranch = HiveBranch.Tips },
+                        HiveQuickAction("Grain", Icons.Outlined.AutoAwesome) { quickBranch = HiveBranch.Grain }, details, back,
+                    )
+                    HiveChoice.Color -> {
+                        val recent2 = ui.recentColors.getOrNull(2)
+                        val recent3 = ui.recentColors.getOrNull(3)
+                        listOf(
+                            HiveQuickAction("White", Icons.Outlined.Palette, selected = ui.color == Color.White, swatch = Color.White) { ui = ui.withColor(Color.White) },
+                            HiveQuickAction("Recent 2", Icons.Outlined.Palette, swatch = recent2) { recent2?.let { ui = ui.withColor(it) } },
+                            HiveQuickAction("Recent 3", Icons.Outlined.Palette, swatch = recent3) { recent3?.let { ui = ui.withColor(it) } }, details, back,
+                        )
+                    }
+                    HiveChoice.Layers -> listOf(
+                        HiveQuickAction("Up", Icons.Outlined.KeyboardArrowUp) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glMoveLayer(layer.id, 1) } } },
+                        HiveQuickAction("Down", Icons.Outlined.KeyboardArrowDown) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glMoveLayer(layer.id, -1) } } },
+                        HiveQuickAction("Options", Icons.Outlined.Layers) { quickBranch = HiveBranch.LayerFlags }, details, back,
+                    )
+                    HiveChoice.Effects -> listOf(
+                        HiveQuickAction("Halftone", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Halftone) },
+                        HiveQuickAction("Chromatic", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Chromatic) },
+                        HiveQuickAction("Liquify", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Liquify) }, details, back,
+                    )
+                    HiveChoice.Actions -> listOf(
+                        HiveQuickAction("Guides", Icons.Outlined.GridOn) {
+                            panelAnchor = Offset(anchor.x / screenW, anchor.y / screenH)
+                            quickChoice = null; ui = ui.copy(popover = StudioPopover.Guides)
+                        },
+                        HiveQuickAction("Debug", Icons.Outlined.BugReport) { quickChoice = null; ui = ui.copy(debugOpen = true) },
+                        HiveQuickAction("PNG", Icons.Outlined.AutoAwesome) { quickChoice = null; exportPng.launch("${project.manifest.title}.png") }, details, back,
+                    )
+                }
+                HiveBranch.Presets -> CanvasUiState.presets.mapIndexed { index, preset ->
+                    HiveQuickAction(listOf("Pen", "Airbrush", "Charcoal", "Marker")[index], Icons.Outlined.Brush,
+                        selected = ui.presetName == preset.name) { ui = ui.withPreset(preset) }
+                } + back
+                HiveBranch.Tips -> listOf(
+                    HiveQuickAction("Round", Icons.Outlined.Brush, selected = ui.shapeId == 0) { ui = ui.copy(shapeId = 0, presetName = "Custom") },
+                    HiveQuickAction("Soft", Icons.Outlined.Brush, selected = ui.shapeId == 1) { ui = ui.copy(shapeId = 1, presetName = "Custom") },
+                    HiveQuickAction("Rough", Icons.Outlined.Brush, selected = ui.shapeId == 2) { ui = ui.copy(shapeId = 2, presetName = "Custom") },
+                    HiveQuickAction("Follow", Icons.Outlined.Tune, selected = ui.followAngle) { ui = ui.copy(followAngle = !ui.followAngle, presetName = "Custom") }, back,
                 )
-                HiveChoice.Color -> listOf(
-                    HiveQuickAction("Recent", Icons.Outlined.Palette) { ui.recentColors.getOrNull(1)?.let { ui = ui.withColor(it) } },
-                    HiveQuickAction("Pick", Icons.Outlined.Colorize) { ui = ui.copy(eyedropperArmed = true); quickChoice = null },
-                    HiveQuickAction("Black", Icons.Outlined.Palette) { ui = ui.withColor(Color.Black) }, more, close,
+                HiveBranch.Grain -> listOf(
+                    HiveQuickAction("Paper", Icons.Outlined.AutoAwesome, selected = ui.grainId == 0) { ui = ui.copy(grainId = 0, presetName = "Custom") },
+                    HiveQuickAction("Tooth", Icons.Outlined.AutoAwesome, selected = ui.grainId == 1) { ui = ui.copy(grainId = 1, presetName = "Custom") },
+                    HiveQuickAction("Blend −", Icons.Outlined.Remove) { ui = ui.copy(grainBlend = (ui.grainBlend - 0.1f).coerceAtLeast(0f), presetName = "Custom") },
+                    HiveQuickAction("Blend +", Icons.Outlined.Add) { ui = ui.copy(grainBlend = (ui.grainBlend + 0.1f).coerceAtMost(1f), presetName = "Custom") }, back,
                 )
-                HiveChoice.Layers -> listOf(
-                    HiveQuickAction("Add", Icons.Outlined.Add) { canvasView?.editDocument { canvasView?.glAddLayer() } },
-                    HiveQuickAction("Copy", Icons.Outlined.ContentCopy) { layers.firstOrNull { it.selected }?.let { layer -> canvasView?.editDocument { canvasView?.glDuplicateLayer(layer.id) } } },
-                    HiveQuickAction("Visible", Icons.Outlined.Visibility) { layers.firstOrNull { it.selected }?.let { layer -> canvasView?.editDocument { canvasView?.glSetLayerVisible(layer.id, !layer.visible) } } }, more, close,
-                )
-                HiveChoice.Effects -> listOf(
-                    HiveQuickAction("HSB", Icons.Outlined.Tune) { openDetails(choice, EffectPanelTab.Hsb) },
-                    HiveQuickAction("Blur", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Blur) },
-                    HiveQuickAction("Liquify", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Liquify) }, more, close,
-                )
-                HiveChoice.Actions -> listOf(
-                    HiveQuickAction("Undo", Icons.Outlined.Undo) { canvasView?.requestUndo() },
-                    HiveQuickAction("Redo", Icons.Outlined.Redo) { canvasView?.requestRedo() },
-                    HiveQuickAction("Fit", Icons.Outlined.CenterFocusStrong) { canvasView?.fitToScreen() }, more, close,
+                HiveBranch.LayerFlags -> listOf(
+                    HiveQuickAction("Alpha", Icons.Outlined.Layers, selected = selectedLayer?.alphaLock == true) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glSetLayerAlphaLock(layer.id, !layer.alphaLock) } } },
+                    HiveQuickAction("Clip", Icons.Outlined.Layers, selected = selectedLayer?.clippingMask == true) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glSetLayerClipping(layer.id, !layer.clippingMask) } } },
+                    HiveQuickAction("Opacity −", Icons.Outlined.Remove) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glSetLayerOpacity(layer.id, (layer.opacity - 0.1f).coerceAtLeast(0f)) } } },
+                    HiveQuickAction("Opacity +", Icons.Outlined.Add) { layerEdit { layer -> canvasView?.editDocument { canvasView?.glSetLayerOpacity(layer.id, (layer.opacity + 0.1f).coerceAtMost(1f)) } } }, back,
                 )
             }
-            HiveQuickMenu(anchor.x, anchor.y, cellW, cellH, safeBounds, hiveTint(choice), quickActions)
+            HiveQuickMenu(anchor.x, anchor.y, cellW, cellH, safeBounds, hiveTint(choice),
+                rootItems = actionsFor(HiveBranch.Root), items = actionsFor(quickBranch),
+                touchEffects = hiveTouchEffects, branch = quickBranch)
         }
 
         if (ui.popover == StudioPopover.Actions) {
@@ -541,6 +612,10 @@ fun ArtStudioScreen(
                     }
                 }
                 PanelSection("WORKSPACE")
+                ActionRow(if (hiveTouchEffects) "Touch effects: On" else "Touch effects: Off") {
+                    hiveTouchEffects = !hiveTouchEffects
+                    hivePrefs.edit().putBoolean("touch_effects", hiveTouchEffects).apply()
+                }
                 if (detachedCells.isNotEmpty()) ActionRow("Reconnect all cells") { HiveChoice.entries.forEach { attach(it) } }
                 ActionRow("Gallery") { leave() }
                 ActionRow("Drawing guides") { ui = ui.copy(popover = StudioPopover.Guides) }
