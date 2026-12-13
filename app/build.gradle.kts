@@ -27,6 +27,8 @@ android {
                 arguments += listOf("-DANDROID_STL=c++_shared")
             }
         }
+
+        buildConfigField("String", "GIT_SHA", "\"${resolveGitSha(rootProject.projectDir)}\"")
     }
 
     externalNativeBuild {
@@ -38,6 +40,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     sourceSets.getByName("main").assets.srcDir(
@@ -123,6 +126,8 @@ tasks.matching { it.name == "mergeDebugAssets" || it.name == "mergeReleaseAssets
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+
     // Jetpack Compose BOM & Material 3
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)
@@ -144,4 +149,17 @@ dependencies {
     // On-Device NPU/GPU Inference (Google AI Edge LiteRT)
     implementation("com.google.ai.edge.litert:litert:1.4.0")
     implementation("com.google.ai.edge.litert:litert-gpu:1.4.0")
+}
+
+fun resolveGitSha(projectDir: File): String {
+    return try {
+        val proc = ProcessBuilder("git", "rev-parse", "--short=12", "HEAD")
+            .directory(projectDir)
+            .redirectErrorStream(true)
+            .start()
+        val text = proc.inputStream.bufferedReader().readText().trim()
+        if (proc.waitFor() == 0 && text.matches(Regex("[0-9a-fA-F]{7,40}"))) text else "unknown"
+    } catch (_: Exception) {
+        "unknown"
+    }
 }

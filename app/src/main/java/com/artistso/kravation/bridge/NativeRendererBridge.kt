@@ -39,6 +39,17 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return if (h != 0L) nativeGetGpuStatus(h) else "Destroyed"
     }
 
+    fun pullNativeDiagnostics(): String = nativePullDiagnostics()
+
+    fun pullEngineSnapshot(): String {
+        val h = nativeHandle
+        return if (h != 0L) nativePullEngineSnapshot(h) else "renderer=destroyed\nvulkan=destroyed\n"
+    }
+
+    fun clearNativeDiagnostics() {
+        nativeClearDiagnostics()
+    }
+
     fun applyBrushPreset(
         baseRadiusPx: Float,
         spacingRatio: Float,
@@ -203,6 +214,9 @@ class NativeRendererBridge(assetManager: AssetManager) {
 
     private external fun nativeCreateEngine(assetManager: AssetManager): Long
     private external fun nativeGetGpuStatus(handle: Long): String
+    private external fun nativePullDiagnostics(): String
+    private external fun nativePullEngineSnapshot(handle: Long): String
+    private external fun nativeClearDiagnostics()
     private external fun nativeApplyBrushPreset(
         handle: Long,
         baseRadiusPx: Float,

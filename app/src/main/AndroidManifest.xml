@@ -20,6 +20,7 @@
         android:required="false" />
 
     <application
+        android:name=".KravationApp"
         android:label="Kravation"
         android:hardwareAccelerated="true"
         android:largeHeap="true"

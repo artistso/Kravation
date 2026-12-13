@@ -1,10 +1,10 @@
 #include "interop/ahb_interop.h"
 #include "core/vulkan_context.h"
 
-#include <android/log.h>
+#include "diag/diag_android.h"
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "ArtEngineInterop", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ArtEngineInterop", __VA_ARGS__)
+#define LOGI(...) KLOG_I("ArtEngineInterop", __VA_ARGS__)
+#define LOGE(...) KLOG_E("ArtEngineInterop", __VA_ARGS__)
 
 bool SharedStrokeSurface::create(uint32_t w, uint32_t h, const VulkanContext& vkCtx) {
     if (w == 0 || h == 0 || vkCtx.device == VK_NULL_HANDLE) {

@@ -34,6 +34,7 @@ private:
 
 public:
     bool initialize(const VulkanContext& vkCtx, AAssetManager* assetManager);
+    bool isReady() const { return pipeline_ != VK_NULL_HANDLE; }
     void invalidateCachedFramebuffers(VkDevice device);
 
     // Zero-copy Vulkan compositing pass: waits on OpenGL ES `eglFenceFd`, blends `activeStroke`
