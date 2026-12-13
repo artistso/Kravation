@@ -1,0 +1,119 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint FILTER_HSB_CURVES = 0u;
+const uint FILTER_HALFTONE = 1u;
+const uint FILTER_CHROMATIC_ABERRATION = 2u;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcLayer;  // Full-canvas RGBA16F snapshot
+layout(set = 0, binding = 1) uniform sampler2D uCurvesLut; // 256x1 RGBA16F (R, G, B, Master curves)
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uDstTile;
+
+layout(push_constant) uniform FilterParams {
+    ivec2 tileOriginPx;
+    ivec2 canvasSizePx;
+    vec2 invCanvasSize;
+    uint filterMode;
+    uint useCurvesLut;
+    float hueShiftRad;      // [-PI .. +PI]
+    float saturationDelta;  // [-1.0 .. +1.0]
+    float brightnessDelta;  // [-1.0 .. +1.0]
+    float halftoneCellPx;   // Dot frequency in pixels [4.0 .. 48.0]
+    vec2 aberrationOffset;  // UV offset vector for R/B split
+} pc;
+
+vec3 linearToSrgb(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 srgbToLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 rgb2hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+// Rotated 2D halftone dot screen evaluation (C=15deg, M=75deg, Y=0deg, K=45deg)
+float halftoneScreen(vec2 canvasPx, float angleRad, float cellPx, float inkDensity) {
+    float c = cos(angleRad);
+    float s = sin(angleRad);
+    vec2 rotPx = mat2(c, -s, s, c) * canvasPx;
+    float cell = max(cellPx, 2.0);
+    vec2 gridUV = fract(rotPx / cell) - 0.5;
+    float dist = length(gridUV) * 1.41421356;
+    float radius = sqrt(clamp(inkDensity, 0.0, 1.0));
+    float aa = 1.5 / cell;
+    return 1.0 - smoothstep(radius - aa, radius + aa, dist);
+}
+
+void main() {
+    ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= 256 || localPx.y >= 256) return;
+
+    ivec2 canvasPxI = pc.tileOriginPx + localPx;
+    if (canvasPxI.x < 0 || canvasPxI.y < 0 ||
+        canvasPxI.x >= pc.canvasSizePx.x || canvasPxI.y >= pc.canvasSizePx.y) {
+        imageStore(uDstTile, localPx, vec4(0.0));
+        return;
+    }
+
+    vec2 canvasPx = vec2(canvasPxI) + 0.5;
+    vec2 uv = canvasPx * pc.invCanvasSize;
+    vec4 origPremul = texelFetch(uSrcLayer, canvasPxI, 0);
+
+    if (origPremul.a <= 1e-5 && pc.filterMode != FILTER_CHROMATIC_ABERRATION) {
+        imageStore(uDstTile, localPx, origPremul);
+        return;
+    }
+
+    vec4 filteredPremul = origPremul;
+    if (pc.filterMode == FILTER_HSB_CURVES) {
+        vec3 straightSrgb = linearToSrgb(origPremul.rgb / max(origPremul.a, 1e-5));
+        vec3 hsv = rgb2hsv(straightSrgb);
+        hsv.x = fract(hsv.x + (pc.hueShiftRad / 6.2831853));
+        hsv.y = clamp(hsv.y + pc.saturationDelta, 0.0, 1.0);
+        hsv.z = clamp(hsv.z + pc.brightnessDelta, 0.0, 1.0);
+        vec3 adjustedSrgb = hsv2rgb(hsv);
+
+        if (pc.useCurvesLut != 0u) {
+            adjustedSrgb.r = texture(uCurvesLut, vec2(clamp(adjustedSrgb.r, 0.0, 1.0), 0.5)).r;
+            adjustedSrgb.g = texture(uCurvesLut, vec2(clamp(adjustedSrgb.g, 0.0, 1.0), 0.5)).g;
+            adjustedSrgb.b = texture(uCurvesLut, vec2(clamp(adjustedSrgb.b, 0.0, 1.0), 0.5)).b;
+            adjustedSrgb.r = texture(uCurvesLut, vec2(clamp(adjustedSrgb.r, 0.0, 1.0), 0.5)).a;
+            adjustedSrgb.g = texture(uCurvesLut, vec2(clamp(adjustedSrgb.g, 0.0, 1.0), 0.5)).a;
+            adjustedSrgb.b = texture(uCurvesLut, vec2(clamp(adjustedSrgb.b, 0.0, 1.0), 0.5)).a;
+        }
+        filteredPremul = vec4(srgbToLinear(adjustedSrgb) * origPremul.a, origPremul.a);
+    } else if (pc.filterMode == FILTER_HALFTONE) {
+        vec3 straightSrgb = linearToSrgb(origPremul.rgb / max(origPremul.a, 1e-5));
+        float k = 1.0 - max(max(straightSrgb.r, straightSrgb.g), straightSrgb.b);
+        vec3 cmy = (k < 0.999) ? ((1.0 - straightSrgb - k) / (1.0 - k)) : vec3(0.0);
+
+        float dotC = halftoneScreen(canvasPx, 0.261799, pc.halftoneCellPx, cmy.x);
+        float dotM = halftoneScreen(canvasPx, 1.308996, pc.halftoneCellPx, cmy.y);
+        float dotY = halftoneScreen(canvasPx, 0.000000, pc.halftoneCellPx, cmy.z);
+        float dotK = halftoneScreen(canvasPx, 0.785398, pc.halftoneCellPx, k);
+        vec3 screenSrgb = (1.0 - vec3(dotC, dotM, dotY)) * (1.0 - dotK);
+        filteredPremul = vec4(srgbToLinear(screenSrgb) * origPremul.a, origPremul.a);
+    } else if (pc.filterMode == FILTER_CHROMATIC_ABERRATION) {
+        vec4 sampleR = texture(uSrcLayer, clamp(uv + pc.aberrationOffset, vec2(0.0), vec2(1.0)));
+        vec4 sampleG = origPremul;
+        vec4 sampleB = texture(uSrcLayer, clamp(uv - pc.aberrationOffset, vec2(0.0), vec2(1.0)));
+        float outAlpha = max(max(sampleR.a, sampleG.a), sampleB.a);
+        filteredPremul = vec4(sampleR.r, sampleG.g, sampleB.b, outAlpha);
+    }
+
+    imageStore(uDstTile, localPx, filteredPremul);
+}

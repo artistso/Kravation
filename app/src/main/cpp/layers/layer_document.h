@@ -2,6 +2,7 @@
 
 #include "layers/undo_manager.h"
 #include "layers/vulkan_tile_pool.h"
+#include "liquify/liquify_engine.h"
 #include "storage/document_serializer.h"
 
 #include <vulkan/vulkan.h>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -105,6 +107,48 @@ public:
     bool setOpacity(uint32_t id, float opacity);
     bool setBlendMode(uint32_t id, uint32_t mode);
 
+    // Phase 5: Non-destructive Filter & Liquify interactive preview + single-undo commit.
+    struct FilterSessionParams {
+        uint32_t kind = 0;           // 0 = HSB/Curves, 1 = GaussianBlur, 2 = Halftone, 3 = ChromaticAberration
+        float hueDeg = 0.0f;         // [-180 .. 180]
+        float saturation = 0.0f;     // [-1 .. 1]
+        float brightness = 0.0f;     // [-1 .. 1]
+        float blurRadiusPx = 0.0f;   // [0 .. 64]
+        float halftoneCellPx = 12.0f;// [4 .. 48]
+        float aberrationPx = 0.0f;   // [-24 .. 24]
+        bool useCurves = false;
+        float curveY[4] = {0.0f, 0.333333f, 0.666667f, 1.0f};
+    };
+
+    bool beginEffectSession(VulkanContext& vk);
+    bool isEffectSessionActive() const { return sessionActive_; }
+    bool updateFilterPreview(
+        VulkanContext& vk,
+        const FilterSessionParams& params,
+        int32_t visMinTx,
+        int32_t visMinTy,
+        int32_t visMaxTx,
+        int32_t visMaxTy
+    );
+    bool applyLiquifyStep(
+        VulkanContext& vk,
+        LiquifyMode mode,
+        float brushX,
+        float brushY,
+        float deltaX,
+        float deltaY,
+        float radius,
+        float strength,
+        float distortion,
+        int32_t visMinTx,
+        int32_t visMinTy,
+        int32_t visMaxTx,
+        int32_t visMaxTy
+    );
+    bool resetLiquifyPreview(VulkanContext& vk);
+    bool commitEffectSession(VulkanContext& vk, bool isLiquify, const FilterSessionParams& params);
+    void cancelEffectSession(VulkanContext& vk);
+
 private:
     struct Snap {
         TileCoord coord{};
@@ -135,9 +179,12 @@ private:
         VkImageView view = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint32_t width = 0;
+        uint32_t height = 0;
     };
 
     bool createPipelines(AAssetManager* assets);
+    bool createImage2D(GpuImage& image, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
     bool createScratch(GpuImage& image, VkImageUsageFlags usage);
     void destroyImage(GpuImage& image);
     void beginGpu(VulkanContext& vk);
@@ -156,6 +203,21 @@ private:
     const SparseRasterLayer* findLayer(uint32_t id) const;
     int layerStorageIndex(uint32_t id) const;
     void freeLayerTiles(SparseRasterLayer& layer);
+    const TileHandle* resolveLayerTile(const SparseRasterLayer& layer, TileCoord coord) const;
+    bool uploadCurvesLut(VulkanContext& vk, VkCommandBuffer cmd, const float curveY[4]);
+    bool uploadLiquifyDispGrid(VulkanContext& vk, VkCommandBuffer cmd);
+    void dispatchFilterForTiles(
+        VulkanContext& vk,
+        VkCommandBuffer cmd,
+        const FilterSessionParams& params,
+        const std::vector<std::pair<TileCoord, TileHandle>>& targets
+    );
+    void dispatchLiquifyForTiles(
+        VulkanContext& vk,
+        VkCommandBuffer cmd,
+        const std::vector<std::pair<TileCoord, TileHandle>>& targets
+    );
+    void releaseEffectSessionGpu();
     bool recordComposite(
         VkCommandBuffer cmd,
         SharedStrokeSurface& canvas,
@@ -206,6 +268,7 @@ private:
     VkSemaphore doneSem_ = VK_NULL_HANDLE;
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
+    VkSampler linearSampler_ = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout commitLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout commitPipeLayout_ = VK_NULL_HANDLE;
@@ -219,8 +282,29 @@ private:
     VkPipelineLayout fallbackPipeLayout_ = VK_NULL_HANDLE;
     VkPipeline fallbackPipe_ = VK_NULL_HANDLE;
 
+    VkDescriptorSetLayout adjustLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout adjustPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline adjustPipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout blurLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout blurPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline blurPipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout liquifyLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout liquifyPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline liquifyPipe_ = VK_NULL_HANDLE;
+
     GpuImage scratch_;
     GpuImage clip_;
+    GpuImage curvesLut_;
+    GpuImage sessionSrc_;
+    GpuImage sessionTemp_;
+    GpuImage dispGrid_;
+    bool sessionActive_ = false;
+    uint32_t sessionLayerId_ = kNoLayerId;
+    LiquifyMeshGrid liquifyGrid_;
+    std::unordered_map<TileCoord, TileHandle, TileCoordHash> previewTiles_;
+
     VkBuffer blobBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory blobMemory_ = VK_NULL_HANDLE;
     void* blobMapped_ = nullptr;

@@ -411,6 +411,111 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    fun setQuickShapeEnabled(enabled: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetQuickShapeEnabled(h, enabled)
+    }
+
+    fun triggerQuickShapeSnapOnGlThread(
+        logicalWidth: Int,
+        logicalHeight: Int,
+        targetFboId: Int,
+        bufferWidth: Int,
+        bufferHeight: Int,
+        transform: FloatArray,
+    ): Int {
+        val h = nativeHandle
+        if (h == 0L) return 0
+        return nativeTriggerQuickShapeSnap(
+            h,
+            logicalWidth,
+            logicalHeight,
+            targetFboId,
+            bufferWidth,
+            bufferHeight,
+            transform,
+        )
+    }
+
+    fun setGuideMode(mode: Int) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetGuideMode(h, mode)
+    }
+
+    fun beginEffectSessionOnGlThread(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeBeginEffectSession(h)
+    }
+
+    fun updateFilterPreviewOnGlThread(
+        kind: Int,
+        hueDeg: Float,
+        saturation: Float,
+        brightness: Float,
+        blurRadiusPx: Float,
+        halftoneCellPx: Float,
+        aberrationPx: Float,
+        useCurves: Boolean,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+    ): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeUpdateFilterPreview(
+            h, kind, hueDeg, saturation, brightness, blurRadiusPx, halftoneCellPx, aberrationPx,
+            useCurves, c0, c1, c2, c3
+        )
+    }
+
+    fun applyLiquifyStepOnGlThread(
+        mode: Int,
+        brushX: Float,
+        brushY: Float,
+        deltaX: Float,
+        deltaY: Float,
+        radius: Float,
+        strength: Float,
+        distortion: Float,
+    ): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeApplyLiquifyStep(
+            h, mode, brushX, brushY, deltaX, deltaY, radius, strength, distortion
+        )
+    }
+
+    fun resetLiquifyPreviewOnGlThread(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeResetLiquifyPreview(h)
+    }
+
+    fun commitEffectSessionOnGlThread(
+        isLiquify: Boolean,
+        kind: Int,
+        hueDeg: Float,
+        saturation: Float,
+        brightness: Float,
+        blurRadiusPx: Float,
+        halftoneCellPx: Float,
+        aberrationPx: Float,
+        useCurves: Boolean,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+    ): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeCommitEffectSession(
+            h, isLiquify, kind, hueDeg, saturation, brightness, blurRadiusPx, halftoneCellPx,
+            aberrationPx, useCurves, c0, c1, c2, c3
+        )
+    }
+
+    fun cancelEffectSessionOnGlThread() {
+        val h = nativeHandle
+        if (h != 0L) nativeCancelEffectSession(h)
+    }
+
     private external fun nativeCreateEngine(assetManager: AssetManager): Long
     private external fun nativeGetGpuStatus(handle: Long): String
     private external fun nativePullDiagnostics(): String
@@ -518,4 +623,60 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeSetTitle(handle: Long, title: String): Boolean
     private external fun nativeRenameLayer(handle: Long, layerId: Int, name: String): Boolean
     private external fun nativeDuplicateLayer(handle: Long, layerId: Int): Int
+    private external fun nativeSetQuickShapeEnabled(handle: Long, enabled: Boolean)
+    private external fun nativeTriggerQuickShapeSnap(
+        handle: Long,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        targetFboId: Int,
+        bufferWidth: Int,
+        bufferHeight: Int,
+        transform: FloatArray,
+    ): Int
+    private external fun nativeSetGuideMode(handle: Long, mode: Int)
+    private external fun nativeBeginEffectSession(handle: Long): Boolean
+    private external fun nativeUpdateFilterPreview(
+        handle: Long,
+        kind: Int,
+        hueDeg: Float,
+        saturation: Float,
+        brightness: Float,
+        blurRadiusPx: Float,
+        halftoneCellPx: Float,
+        aberrationPx: Float,
+        useCurves: Boolean,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+    ): Boolean
+    private external fun nativeApplyLiquifyStep(
+        handle: Long,
+        mode: Int,
+        brushX: Float,
+        brushY: Float,
+        deltaX: Float,
+        deltaY: Float,
+        radius: Float,
+        strength: Float,
+        distortion: Float,
+    ): Boolean
+    private external fun nativeResetLiquifyPreview(handle: Long): Boolean
+    private external fun nativeCommitEffectSession(
+        handle: Long,
+        isLiquify: Boolean,
+        kind: Int,
+        hueDeg: Float,
+        saturation: Float,
+        brightness: Float,
+        blurRadiusPx: Float,
+        halftoneCellPx: Float,
+        aberrationPx: Float,
+        useCurves: Boolean,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+    ): Boolean
+    private external fun nativeCancelEffectSession(handle: Long)
 }

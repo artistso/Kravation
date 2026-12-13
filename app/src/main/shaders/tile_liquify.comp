@@ -1,0 +1,83 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcLayer; // Full-canvas RGBA16F snapshot
+layout(set = 0, binding = 1) uniform sampler2D uDispGrid; // RG32F forward displacement (current - rest) in canvas px
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D uDstTile;
+
+layout(push_constant) uniform LiquifyParams {
+    ivec2 tileOriginPx;
+    ivec2 canvasSizePx;
+    vec2 invCanvasSize;
+} pc;
+
+// Cubic Catmull-Rom weight for smooth bicubic sampling during stretching.
+vec4 cubicWeights(float x) {
+    float x2 = x * x;
+    float x3 = x2 * x;
+    return 0.5 * vec4(
+        -x3 + 2.0 * x2 - x,
+        3.0 * x3 - 5.0 * x2 + 2.0,
+        -3.0 * x3 + 4.0 * x2 + x,
+        x3 - x2
+    );
+}
+
+vec4 sampleBicubic(vec2 canvasPx) {
+    vec2 p = canvasPx - 0.5;
+    ivec2 base = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec4 wx = cubicWeights(f.x);
+    vec4 wy = cubicWeights(f.y);
+
+    vec4 sum = vec4(0.0);
+    for (int j = -1; j <= 2; ++j) {
+        vec4 rowSum = vec4(0.0);
+        int py = base.y + j;
+        for (int i = -1; i <= 2; ++i) {
+            int px = base.x + i;
+            vec4 texel = vec4(0.0);
+            if (px >= 0 && py >= 0 && px < pc.canvasSizePx.x && py < pc.canvasSizePx.y) {
+                texel = texelFetch(uSrcLayer, ivec2(px, py), 0);
+            }
+            rowSum += texel * wx[i + 1];
+        }
+        sum += rowSum * wy[j + 1];
+    }
+    // Clamp negative ringing on alpha and premultiplied RGB.
+    sum = max(sum, vec4(0.0));
+    sum.a = clamp(sum.a, 0.0, 1.0);
+    return sum;
+}
+
+void main() {
+    ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= 256 || localPx.y >= 256) return;
+
+    ivec2 dstCanvasI = pc.tileOriginPx + localPx;
+    if (dstCanvasI.x < 0 || dstCanvasI.y < 0 ||
+        dstCanvasI.x >= pc.canvasSizePx.x || dstCanvasI.y >= pc.canvasSizePx.y) {
+        imageStore(uDstTile, localPx, vec4(0.0));
+        return;
+    }
+
+    vec2 dstPos = vec2(dstCanvasI) + 0.5;
+    // Fixed-point inversion of forward displacement map F(u) = u + D(u) = dstPos.
+    vec2 srcPos = dstPos;
+    for (int iter = 0; iter < 6; ++iter) {
+        vec2 uv = clamp(srcPos * pc.invCanvasSize, vec2(0.0), vec2(1.0));
+        vec2 disp = texture(uDispGrid, uv).rg;
+        vec2 err = (srcPos + disp) - dstPos;
+        srcPos -= err * 0.75;
+    }
+
+    if (srcPos.x < -1.0 || srcPos.y < -1.0 ||
+        srcPos.x > float(pc.canvasSizePx.x) + 1.0 ||
+        srcPos.y > float(pc.canvasSizePx.y) + 1.0) {
+        imageStore(uDstTile, localPx, vec4(0.0));
+        return;
+    }
+
+    vec4 color = sampleBicubic(srcPos);
+    imageStore(uDstTile, localPx, color);
+}

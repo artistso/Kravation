@@ -34,9 +34,13 @@ class StrokeBatchSlot(maxPointsPerBatch: Int = 256) {
     @Volatile
     var isStrokeStart: Boolean = false
 
-    fun reset(strokeStart: Boolean) {
+    @Volatile
+    var isQuickShapeSnap: Boolean = false
+
+    fun reset(strokeStart: Boolean, quickShapeSnap: Boolean = false) {
         pointCount = 0
         isStrokeStart = strokeStart
+        isQuickShapeSnap = quickShapeSnap
     }
 
     fun appendPoint(
@@ -87,7 +91,26 @@ class LowLatencyCanvasView(
     @Volatile
     var eyedropperArmed: Boolean = false
 
+    @Volatile
+    var quickShapeEnabled: Boolean = true
+
+    @Volatile
+    var liquifyActive: Boolean = false
+
+    @Volatile
+    var liquifyMode: Int = 0
+
+    @Volatile
+    var liquifyRadiusPx: Float = 120f
+
+    @Volatile
+    var liquifyStrength: Float = 0.65f
+
+    @Volatile
+    var liquifyDistortion: Float = 0.0f
+
     var onColorSampled: ((argb: Int) -> Unit)? = null
+    var onQuickShapeSnapped: ((shapeType: Int) -> Unit)? = null
 
     var documentCanvasWidth: Int = 0
         private set
@@ -98,6 +121,34 @@ class LowLatencyCanvasView(
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeIsStylus: Boolean = false
     private var isDrawingStroke: Boolean = false
+
+    // Phase 5: QuickShape dwell timer (zero-GC pre-allocated runnable).
+    private val dwellMoveThresholdPx = 2.5f * resources.displayMetrics.density
+    private val dwellMinStrokePx = 16f * resources.displayMetrics.density
+    private var dwellAnchorX = 0f
+    private var dwellAnchorY = 0f
+    private var strokeTravelPx = 0f
+    private var lastRawScreenX = 0f
+    private var lastRawScreenY = 0f
+    private var dwellArmed = false
+    private var quickShapeSnappedThisStroke = false
+    private val dwellRunnable = Runnable {
+        if (isDrawingStroke && quickShapeEnabled && !quickShapeSnappedThisStroke &&
+            !liquifyActive && strokeTravelPx >= dwellMinStrokePx
+        ) {
+            val renderer = frontBufferedRenderer ?: return@Runnable
+            quickShapeSnappedThisStroke = true
+            dwellArmed = false
+            val slot = acquireSlot(strokeStart = false, quickShapeSnap = true)
+            renderer.renderFrontBufferedLayer(slot)
+        }
+    }
+
+    // Phase 5: Liquify active drag state.
+    private var isLiquifyDragging = false
+    private var liquifyPointerId = MotionEvent.INVALID_POINTER_ID
+    private var lastLiquifyCanvasX = 0f
+    private var lastLiquifyCanvasY = 0f
 
     private var fingerCandidate = false
     private var pendingScreenX = 0f
@@ -148,6 +199,20 @@ class LowLatencyCanvasView(
             transform: FloatArray,
             param: StrokeBatchSlot
         ) {
+            if (param.isQuickShapeSnap) {
+                val snappedType = nativeBridge.triggerQuickShapeSnapOnGlThread(
+                    logicalWidth = width,
+                    logicalHeight = height,
+                    targetFboId = bufferInfo.frameBufferId,
+                    bufferWidth = bufferInfo.width,
+                    bufferHeight = bufferInfo.height,
+                    transform = transform,
+                )
+                if (snappedType > 0) {
+                    mainHandler.post { onQuickShapeSnapped?.invoke(snappedType) }
+                }
+                return
+            }
             if (param.isStrokeStart) {
                 nativeBridge.beginStrokeOnGlThread()
             }
@@ -396,6 +461,147 @@ class LowLatencyCanvasView(
         renderer.renderMultiBufferedLayer(emptyBatchList)
     }
 
+    fun setQuickShape(enabled: Boolean) {
+        quickShapeEnabled = enabled
+        nativeBridge.setQuickShapeEnabled(enabled)
+    }
+
+    fun setGuideMode(mode: Int) {
+        nativeBridge.setGuideMode(mode)
+    }
+
+    fun copyCanvasToScreenMatrix(out: FloatArray) {
+        if (out.size >= 9) {
+            gestureController.canvasToScreenMatrix.getValues(out)
+        }
+    }
+
+    fun beginEffectSession() {
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            nativeBridge.beginEffectSessionOnGlThread()
+        }
+    }
+
+    fun updateFilterPreview(
+        kind: Int,
+        hueDeg: Float,
+        saturation: Float,
+        brightness: Float,
+        blurRadiusPx: Float,
+        halftoneCellPx: Float,
+        aberrationPx: Float,
+        useCurves: Boolean,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+    ) {
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            nativeBridge.updateFilterPreviewOnGlThread(
+                kind, hueDeg, saturation, brightness, blurRadiusPx, halftoneCellPx, aberrationPx,
+                useCurves, c0, c1, c2, c3
+            )
+        }
+        requestViewportRedraw(immediate = false)
+    }
+
+    fun resetLiquifyPreview() {
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            nativeBridge.resetLiquifyPreviewOnGlThread()
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    fun commitEffectSession(
+        isLiquify: Boolean,
+        kind: Int,
+        hueDeg: Float,
+        saturation: Float,
+        brightness: Float,
+        blurRadiusPx: Float,
+        halftoneCellPx: Float,
+        aberrationPx: Float,
+        useCurves: Boolean,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+    ) {
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            nativeBridge.commitEffectSessionOnGlThread(
+                isLiquify, kind, hueDeg, saturation, brightness, blurRadiusPx, halftoneCellPx,
+                aberrationPx, useCurves, c0, c1, c2, c3
+            )
+            publishHistoryFromGlThread()
+            publishLayersFromGlThread()
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    fun cancelEffectSession() {
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            nativeBridge.cancelEffectSessionOnGlThread()
+        }
+        renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    private fun cancelDwellTimer() {
+        mainHandler.removeCallbacks(dwellRunnable)
+        dwellArmed = false
+    }
+
+    private fun resetDwellState(screenX: Float, screenY: Float) {
+        cancelDwellTimer()
+        dwellAnchorX = screenX
+        dwellAnchorY = screenY
+        lastRawScreenX = screenX
+        lastRawScreenY = screenY
+        strokeTravelPx = 0f
+        quickShapeSnappedThisStroke = false
+    }
+
+    private fun updateDwellOnMove(screenX: Float, screenY: Float) {
+        if (!quickShapeEnabled || quickShapeSnappedThisStroke || liquifyActive) return
+        strokeTravelPx += hypot(screenX - lastRawScreenX, screenY - lastRawScreenY)
+        lastRawScreenX = screenX
+        lastRawScreenY = screenY
+        val drift = hypot(screenX - dwellAnchorX, screenY - dwellAnchorY)
+        if (drift > dwellMoveThresholdPx) {
+            dwellAnchorX = screenX
+            dwellAnchorY = screenY
+            mainHandler.removeCallbacks(dwellRunnable)
+            if (strokeTravelPx >= dwellMinStrokePx) {
+                dwellArmed = true
+                mainHandler.postDelayed(dwellRunnable, 400L)
+            }
+        } else if (!dwellArmed && strokeTravelPx >= dwellMinStrokePx) {
+            dwellArmed = true
+            mainHandler.postDelayed(dwellRunnable, 400L)
+        }
+    }
+
+    private fun dispatchLiquifyDrag(screenX: Float, screenY: Float, pressure: Float, isStylus: Boolean) {
+        val (cx, cy) = toCanvas(screenX, screenY)
+        val dx = cx - lastLiquifyCanvasX
+        val dy = cy - lastLiquifyCanvasY
+        lastLiquifyCanvasX = cx
+        lastLiquifyCanvasY = cy
+        val mode = liquifyMode
+        val radius = liquifyRadiusPx
+        val strength = (liquifyStrength * normalizePressure(pressure, isStylus)).coerceIn(0.05f, 1.0f)
+        val distortion = liquifyDistortion
+        val renderer = frontBufferedRenderer ?: return
+        renderer.execute {
+            nativeBridge.applyLiquifyStepOnGlThread(mode, cx, cy, dx, dy, radius, strength, distortion)
+        }
+        requestViewportRedraw(immediate = false)
+    }
+
     private fun consumeSample(screenX: Float, screenY: Float): Boolean {
         if (!eyedropperArmed) return false
         tmpPts[0] = screenX
@@ -407,10 +613,10 @@ class LowLatencyCanvasView(
         return true
     }
 
-    private fun acquireSlot(strokeStart: Boolean): StrokeBatchSlot {
+    private fun acquireSlot(strokeStart: Boolean, quickShapeSnap: Boolean = false): StrokeBatchSlot {
         val slot = slotRing[nextSlotIndex and RING_MASK]
         nextSlotIndex++
-        slot.reset(strokeStart)
+        slot.reset(strokeStart, quickShapeSnap)
         return slot
     }
 
@@ -455,11 +661,67 @@ class LowLatencyCanvasView(
                 (event.flags and MotionEvent.FLAG_CANCELED) != 0
 
         if (isHardwarePalmCanceled) {
+            cancelDwellTimer()
+            isLiquifyDragging = false
+            liquifyPointerId = MotionEvent.INVALID_POINTER_ID
             fingerCandidate = false
             stylusHovering = false
             gestureController.onFingerTouchEvent(event)
             if (isDrawingStroke) {
                 cancelActiveStroke(renderer)
+            }
+            return true
+        }
+
+        // Phase 5: Liquify mode intercepts single-pointer drags while preserving multi-finger camera gestures.
+        if (liquifyActive) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val toolType = event.getToolType(0)
+                    val isStylus = isStylusTool(toolType)
+                    if (isStylus || !stylusOnlyMode) {
+                        liquifyPointerId = event.getPointerId(0)
+                        isLiquifyDragging = true
+                        val (cx, cy) = toCanvas(event.x, event.y)
+                        lastLiquifyCanvasX = cx
+                        lastLiquifyCanvasY = cy
+                        if (liquifyMode != 0) {
+                            dispatchLiquifyDrag(event.x, event.y, event.pressure, isStylus)
+                        }
+                    }
+                    if (!isStylus) {
+                        gestureController.onFingerTouchEvent(event)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    isLiquifyDragging = false
+                    liquifyPointerId = MotionEvent.INVALID_POINTER_ID
+                    gestureController.onFingerTouchEvent(event)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (isLiquifyDragging && event.pointerCount == 1) {
+                        val ptrIdx = event.findPointerIndex(liquifyPointerId)
+                        if (ptrIdx >= 0) {
+                            dispatchLiquifyDrag(
+                                event.getX(ptrIdx),
+                                event.getY(ptrIdx),
+                                event.getPressure(ptrIdx),
+                                isStylusTool(event.getToolType(ptrIdx)),
+                            )
+                        }
+                        return true
+                    }
+                    gestureController.onFingerTouchEvent(event)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    isLiquifyDragging = false
+                    liquifyPointerId = MotionEvent.INVALID_POINTER_ID
+                    gestureController.onFingerTouchEvent(event)
+                    return true
+                }
             }
             return true
         }
@@ -526,6 +788,7 @@ class LowLatencyCanvasView(
                 if (isDrawingStroke) {
                     val ptrIdx = event.findPointerIndex(activePointerId)
                     if (ptrIdx < 0) return true
+                    updateDwellOnMove(event.getX(ptrIdx), event.getY(ptrIdx))
                     predictor.record(event)
                     val slot = acquireSlot(strokeStart = false)
                     val histCount = event.historySize
@@ -649,6 +912,7 @@ class LowLatencyCanvasView(
         activeStrokeIsStylus = true
         isDrawingStroke = true
         fingerCandidate = false
+        resetDwellState(event.getX(index), event.getY(index))
         predictor.record(event)
         val slot = acquireSlot(strokeStart = true)
         appendSample(
@@ -673,6 +937,8 @@ class LowLatencyCanvasView(
         activeStrokeIsStylus = false
         isDrawingStroke = true
         fingerCandidate = false
+        resetDwellState(pendingScreenX, pendingScreenY)
+        updateDwellOnMove(event.getX(ptrIdx), event.getY(ptrIdx))
         predictor.record(event)
         val slot = acquireSlot(strokeStart = true)
         appendSample(
@@ -746,22 +1012,26 @@ class LowLatencyCanvasView(
         ptrIdx: Int,
         renderer: GLFrontBufferedRenderer<StrokeBatchSlot>
     ) {
-        val slot = acquireSlot(strokeStart = false)
-        val safeIdx = ptrIdx.coerceIn(0, event.pointerCount - 1)
-        appendSample(
-            slot,
-            event.getX(safeIdx),
-            event.getY(safeIdx),
-            event.getPressure(safeIdx),
-            event.getAxisValue(MotionEvent.AXIS_TILT, safeIdx),
-            event.getAxisValue(MotionEvent.AXIS_ORIENTATION, safeIdx),
-            predicted = false,
-            stylus = activeStrokeIsStylus,
-        )
-        renderer.renderFrontBufferedLayer(slot)
+        cancelDwellTimer()
+        if (!quickShapeSnappedThisStroke) {
+            val slot = acquireSlot(strokeStart = false)
+            val safeIdx = ptrIdx.coerceIn(0, event.pointerCount - 1)
+            appendSample(
+                slot,
+                event.getX(safeIdx),
+                event.getY(safeIdx),
+                event.getPressure(safeIdx),
+                event.getAxisValue(MotionEvent.AXIS_TILT, safeIdx),
+                event.getAxisValue(MotionEvent.AXIS_ORIENTATION, safeIdx),
+                predicted = false,
+                stylus = activeStrokeIsStylus,
+            )
+            renderer.renderFrontBufferedLayer(slot)
+        }
         renderer.commit()
 
         isDrawingStroke = false
+        quickShapeSnappedThisStroke = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         activeStrokeIsStylus = false
         if (event.actionMasked == MotionEvent.ACTION_UP &&
@@ -772,7 +1042,9 @@ class LowLatencyCanvasView(
     }
 
     private fun cancelActiveStroke(renderer: GLFrontBufferedRenderer<StrokeBatchSlot>) {
+        cancelDwellTimer()
         isDrawingStroke = false
+        quickShapeSnappedThisStroke = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         activeStrokeIsStylus = false
         fingerCandidate = false
@@ -784,7 +1056,9 @@ class LowLatencyCanvasView(
 
     fun clearCanvas() {
         val renderer = frontBufferedRenderer ?: return
+        cancelDwellTimer()
         isDrawingStroke = false
+        quickShapeSnappedThisStroke = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         fingerCandidate = false
         renderer.cancel()
@@ -798,6 +1072,7 @@ class LowLatencyCanvasView(
     }
 
     fun release() {
+        cancelDwellTimer()
         val renderer = frontBufferedRenderer ?: return
         frontBufferedRenderer = null
         val latch = CountDownLatch(1)

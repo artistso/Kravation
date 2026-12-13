@@ -1,0 +1,72 @@
+#version 450
+// 1D separable Gaussian blur workgroup processing one 256-pixel scanline per group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const int MAX_RADIUS = 64;
+shared vec4 sLineCache[256 + 2 * MAX_RADIUS];
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcImage;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uDstImage;
+
+layout(push_constant) uniform BlurParams {
+    ivec2 tileOriginPx;
+    ivec2 canvasSizePx;
+    int radius;         // Clamped [1 .. 64]
+    float sigma;        // Gaussian standard deviation
+    int isVerticalPass; // 0 = Horizontal (writes canvas coords to temp), 1 = Vertical (writes tile coords)
+    int stridePx;       // 1 for normal radii, >1 for large-radius blurs
+} pc;
+
+vec4 fetchCanvas(ivec2 px) {
+    if (px.x < 0 || px.y < 0 || px.x >= pc.canvasSizePx.x || px.y >= pc.canvasSizePx.y) {
+        return vec4(0.0);
+    }
+    return texelFetch(uSrcImage, px, 0);
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int lineIdx = int(gl_WorkGroupID.y); // [0 .. 255]
+    int rad = clamp(pc.radius, 1, MAX_RADIUS);
+    int stride = max(pc.stridePx, 1);
+
+    ivec2 localCoord = (pc.isVerticalPass == 0) ? ivec2(tid, lineIdx) : ivec2(lineIdx, tid);
+    ivec2 baseCanvas = pc.tileOriginPx + localCoord;
+    ivec2 stepDir = (pc.isVerticalPass == 0) ? ivec2(stride, 0) : ivec2(0, stride);
+
+    // 1. Center load into shared memory
+    sLineCache[tid + MAX_RADIUS] = fetchCanvas(baseCanvas);
+
+    // 2. Halo apron loads (left/top and right/bottom border texels across tile seams)
+    if (tid < rad) {
+        sLineCache[MAX_RADIUS - rad + tid] = fetchCanvas(baseCanvas - stepDir * rad);
+        sLineCache[MAX_RADIUS + 256 + tid] = fetchCanvas(baseCanvas + stepDir * 256);
+    }
+    barrier();
+
+    if (baseCanvas.x < 0 || baseCanvas.y < 0 ||
+        baseCanvas.x >= pc.canvasSizePx.x || baseCanvas.y >= pc.canvasSizePx.y) {
+        if (pc.isVerticalPass != 0) {
+            imageStore(uDstImage, localCoord, vec4(0.0));
+        }
+        return;
+    }
+
+    // 3. Evaluate 1D normalized Gaussian kernel on premultiplied RGBA16F
+    float effectiveSigma = max(pc.sigma / float(stride), 0.35);
+    float invTwoSigmaSq = 1.0 / max(2.0 * effectiveSigma * effectiveSigma, 1e-4);
+    vec4 accum = vec4(0.0);
+    float weightSum = 0.0;
+    for (int k = -rad; k <= rad; ++k) {
+        float w = exp(-float(k * k) * invTwoSigmaSq);
+        accum += sLineCache[tid + MAX_RADIUS + k] * w;
+        weightSum += w;
+    }
+    vec4 result = accum / max(weightSum, 1e-5);
+
+    if (pc.isVerticalPass == 0) {
+        imageStore(uDstImage, baseCanvas, result);
+    } else {
+        imageStore(uDstImage, localCoord, result);
+    }
+}
