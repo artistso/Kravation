@@ -237,6 +237,9 @@ void LayerDocument::shutdown() {
     for (SparseRasterLayer& layer : layers_) {
         layer.tiles.clear();
     }
+    previewTiles_.clear();
+    sessionActive_ = false;
+    sessionLayerId_ = kNoLayerId;
     pool_.destroyAll();
     flattened_.clear();
 
@@ -251,6 +254,9 @@ void LayerDocument::shutdown() {
     destroyPipeline(commitPipe_, commitPipeLayout_, commitLayout_);
     destroyPipeline(bindlessPipe_, bindlessPipeLayout_, bindlessLayout_);
     destroyPipeline(fallbackPipe_, fallbackPipeLayout_, fallbackLayout_);
+    destroyPipeline(adjustPipe_, adjustPipeLayout_, adjustLayout_);
+    destroyPipeline(blurPipe_, blurPipeLayout_, blurLayout_);
+    destroyPipeline(liquifyPipe_, liquifyPipeLayout_, liquifyLayout_);
     if (descPool_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(device, descPool_, nullptr);
         descPool_ = VK_NULL_HANDLE;
@@ -258,6 +264,10 @@ void LayerDocument::shutdown() {
     if (sampler_ != VK_NULL_HANDLE) {
         vkDestroySampler(device, sampler_, nullptr);
         sampler_ = VK_NULL_HANDLE;
+    }
+    if (linearSampler_ != VK_NULL_HANDLE) {
+        vkDestroySampler(device, linearSampler_, nullptr);
+        linearSampler_ = VK_NULL_HANDLE;
     }
     if (blobMapped_ != nullptr) {
         vkUnmapMemory(device, blobMemory_);
@@ -277,6 +287,10 @@ void LayerDocument::shutdown() {
     stagingMemory_ = VK_NULL_HANDLE;
     destroyImage(scratch_);
     destroyImage(clip_);
+    destroyImage(curvesLut_);
+    destroyImage(sessionSrc_);
+    destroyImage(sessionTemp_);
+    destroyImage(dispGrid_);
     if (cmd_ != VK_NULL_HANDLE && vk_->commandPool != VK_NULL_HANDLE) {
         vkFreeCommandBuffers(device, vk_->commandPool, 1, &cmd_);
         cmd_ = VK_NULL_HANDLE;
@@ -296,12 +310,19 @@ void LayerDocument::shutdown() {
     undo_.clear();
 }
 
-bool LayerDocument::createScratch(GpuImage& image, VkImageUsageFlags usage) {
+bool LayerDocument::createImage2D(
+    GpuImage& image,
+    uint32_t width,
+    uint32_t height,
+    VkFormat format,
+    VkImageUsageFlags usage
+) {
+    destroyImage(image);
     VkImageCreateInfo imageInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
-        .extent = {TILE_SIZE, TILE_SIZE, 1},
+        .format = format,
+        .extent = {std::max(1u, width), std::max(1u, height), 1},
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -322,17 +343,28 @@ bool LayerDocument::createScratch(GpuImage& image, VkImageUsageFlags usage) {
     };
     if (vkAllocateMemory(vk_->device, &alloc, nullptr, &image.memory) != VK_SUCCESS ||
         vkBindImageMemory(vk_->device, image.image, image.memory, 0) != VK_SUCCESS) {
+        destroyImage(image);
         return false;
     }
     VkImageViewCreateInfo view = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = image.image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .format = format,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
     };
     image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    return vkCreateImageView(vk_->device, &view, nullptr, &image.view) == VK_SUCCESS;
+    image.width = std::max(1u, width);
+    image.height = std::max(1u, height);
+    if (vkCreateImageView(vk_->device, &view, nullptr, &image.view) != VK_SUCCESS) {
+        destroyImage(image);
+        return false;
+    }
+    return true;
+}
+
+bool LayerDocument::createScratch(GpuImage& image, VkImageUsageFlags usage) {
+    return createImage2D(image, TILE_SIZE, TILE_SIZE, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
 }
 
 void LayerDocument::destroyImage(GpuImage& image) {
@@ -363,6 +395,19 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
     };
     if (vkCreateSampler(device, &samplerInfo, nullptr, &sampler_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkSamplerCreateInfo linearSamplerInfo = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    };
+    if (vkCreateSampler(device, &linearSamplerInfo, nullptr, &linearSampler_) != VK_SUCCESS) {
         return false;
     }
 
@@ -569,6 +614,100 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
     if (!useBindless_) {
         LOGI("Using fallback layer compositor");
     }
+
+    // Phase 5: 256x1 RGBA16F Curves LUT + Adjustments, Gaussian Blur, and Liquify compute pipelines.
+    if (!createImage2D(
+            curvesLut_,
+            256u,
+            1u,
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        LOGE("Failed to create curves LUT image");
+    }
+
+    {
+        VkDescriptorSetLayoutBinding bindings[3] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo setInfo = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 3,
+            .pBindings = bindings,
+        };
+        if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &adjustLayout_) == VK_SUCCESS) {
+            VkPushConstantRange pushRange = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 56u};
+            VkPipelineLayoutCreateInfo plInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &adjustLayout_,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &pushRange,
+            };
+            if (vkCreatePipelineLayout(device, &plInfo, nullptr, &adjustPipeLayout_) == VK_SUCCESS) {
+                VkShaderModule mod = loadSpv(device, assets, "shaders/layer_adjustments.comp.spv");
+                adjustPipe_ = makeComputePipeline(device, mod, adjustPipeLayout_);
+                if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(device, mod, nullptr);
+            }
+        }
+    }
+
+    {
+        VkDescriptorSetLayoutBinding bindings[2] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo setInfo = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 2,
+            .pBindings = bindings,
+        };
+        if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &blurLayout_) == VK_SUCCESS) {
+            VkPushConstantRange pushRange = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32u};
+            VkPipelineLayoutCreateInfo plInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &blurLayout_,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &pushRange,
+            };
+            if (vkCreatePipelineLayout(device, &plInfo, nullptr, &blurPipeLayout_) == VK_SUCCESS) {
+                VkShaderModule mod = loadSpv(device, assets, "shaders/tile_gaussian_blur.comp.spv");
+                blurPipe_ = makeComputePipeline(device, mod, blurPipeLayout_);
+                if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(device, mod, nullptr);
+            }
+        }
+    }
+
+    {
+        VkDescriptorSetLayoutBinding bindings[3] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo setInfo = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 3,
+            .pBindings = bindings,
+        };
+        if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &liquifyLayout_) == VK_SUCCESS) {
+            VkPushConstantRange pushRange = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 24u};
+            VkPipelineLayoutCreateInfo plInfo = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &liquifyLayout_,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &pushRange,
+            };
+            if (vkCreatePipelineLayout(device, &plInfo, nullptr, &liquifyPipeLayout_) == VK_SUCCESS) {
+                VkShaderModule mod = loadSpv(device, assets, "shaders/tile_liquify.comp.spv");
+                liquifyPipe_ = makeComputePipeline(device, mod, liquifyPipeLayout_);
+                if (mod != VK_NULL_HANDLE) vkDestroyShaderModule(device, mod, nullptr);
+            }
+        }
+    }
+
     return true;
 }
 
@@ -911,7 +1050,7 @@ bool LayerDocument::recordComposite(
             info.visible = layer.visible;
             info.clippingMask = layer.clippingMask;
             info.opacity = layer.opacity;
-            info.hasTile = layer.tiles.find(coord) != layer.tiles.end();
+            info.hasTile = resolveLayerTile(layer, coord) != nullptr;
             info.hasMask = layer.maskLayerId != kNoLayerId;
             if (info.hasMask) {
                 const SparseRasterLayer* mask = findLayer(layer.maskLayerId);
@@ -933,11 +1072,11 @@ bool LayerDocument::recordComposite(
             for (int index : selected) {
                 if (blob.layerCount >= kBlobLayerCap || views.size() + 2 > kBindlessSamplers) break;
                 const SparseRasterLayer& layer = layers_[static_cast<size_t>(index)];
-                auto tileIt = layer.tiles.find(coord);
-                if (tileIt == layer.tiles.end()) continue;
+                const TileHandle* tilePtr = resolveLayerTile(layer, coord);
+                if (tilePtr == nullptr) continue;
                 GpuLayerDescriptor desc{};
                 desc.textureIndex = static_cast<uint32_t>(views.size());
-                views.push_back(tileIt->second.view);
+                views.push_back(tilePtr->view);
                 desc.maskIndex = kNoLayerId;
                 if (layer.maskLayerId != kNoLayerId) {
                     const SparseRasterLayer* mask = findLayer(layer.maskLayerId);
@@ -1042,12 +1181,12 @@ bool LayerDocument::recordComposite(
             uint32_t dispatched = 0;
             for (int index : selected) {
                 const SparseRasterLayer& layer = layers_[static_cast<size_t>(index)];
-                auto tileIt = layer.tiles.find(coord);
-                if (tileIt == layer.tiles.end()) {
+                const TileHandle* tilePtr = resolveLayerTile(layer, coord);
+                if (tilePtr == nullptr) {
                     stackComplete = false;
                     break;
                 }
-                VkImageView maskView = tileIt->second.view;
+                VkImageView maskView = tilePtr->view;
                 uint32_t hasMask = 0;
                 if (layer.maskLayerId != kNoLayerId) {
                     const SparseRasterLayer* mask = findLayer(layer.maskLayerId);
@@ -1064,7 +1203,7 @@ bool LayerDocument::recordComposite(
                     stackComplete = false;
                     break;
                 }
-                VkDescriptorImageInfo srcInfo = {sampler_, tileIt->second.view, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo srcInfo = {sampler_, tilePtr->view, VK_IMAGE_LAYOUT_GENERAL};
                 VkDescriptorImageInfo maskInfo = {sampler_, maskView, VK_IMAGE_LAYOUT_GENERAL};
                 VkDescriptorImageInfo accumInfo = {VK_NULL_HANDLE, scratch_.view, VK_IMAGE_LAYOUT_GENERAL};
                 VkDescriptorImageInfo clipInfo = {VK_NULL_HANDLE, clip_.view, VK_IMAGE_LAYOUT_GENERAL};

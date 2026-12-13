@@ -95,6 +95,51 @@ fun ArtStudioScreen(
     var undoCount by remember { mutableIntStateOf(0) }
     var redoCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var viewportTick by remember { mutableIntStateOf(0) }
+    val guideMatrix = remember { FloatArray(9) { if (it == 0 || it == 4 || it == 8) 1f else 0f } }
+
+    fun pushFilterPreview(draft: FilterDraft) {
+        if (draft.tab == EffectPanelTab.Liquify) return
+        canvasView?.updateFilterPreview(
+            kind = draft.tab.filterKind,
+            hueDeg = draft.hueDeg,
+            saturation = draft.saturation,
+            brightness = draft.brightness,
+            blurRadiusPx = draft.blurRadiusPx,
+            halftoneCellPx = draft.halftoneCellPx,
+            aberrationPx = draft.aberrationPx,
+            useCurves = draft.useCurves,
+            c0 = 0f,
+            c1 = draft.curveShadow,
+            c2 = draft.curveHighlight,
+            c3 = 1f,
+        )
+    }
+
+    fun closeEffectSession(commit: Boolean) {
+        if (!ui.effectActive) return
+        val draft = ui.filter
+        if (commit) {
+            canvasView?.commitEffectSession(
+                isLiquify = draft.tab == EffectPanelTab.Liquify,
+                kind = draft.tab.filterKind.coerceAtLeast(0),
+                hueDeg = draft.hueDeg,
+                saturation = draft.saturation,
+                brightness = draft.brightness,
+                blurRadiusPx = draft.blurRadiusPx,
+                halftoneCellPx = draft.halftoneCellPx,
+                aberrationPx = draft.aberrationPx,
+                useCurves = draft.useCurves,
+                c0 = 0f,
+                c1 = draft.curveShadow,
+                c2 = draft.curveHighlight,
+                c3 = 1f,
+            )
+        } else {
+            canvasView?.cancelEffectSession()
+        }
+        ui = ui.copy(effectActive = false, popover = null, filter = FilterDraft())
+    }
 
     val exportDoc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -123,6 +168,7 @@ fun ArtStudioScreen(
     }
 
     fun leave() {
+        if (ui.effectActive) closeEffectSession(commit = false)
         val webp = encodeThumbnail(nativeBridge)
         canvasView?.retireDocument(webp) ?: nativeBridge.retireDocument(webp)
         onClose()
@@ -178,6 +224,17 @@ fun ArtStudioScreen(
                 canvasView = view
                 view.setDocumentCanvasSize(project.manifest.width, project.manifest.height)
                 view.eyedropperArmed = ui.eyedropperArmed
+                view.setQuickShape(ui.quickShapeEnabled)
+                view.setGuideMode(ui.guideMode.nativeId)
+                view.liquifyActive = ui.effectActive && ui.filter.tab == EffectPanelTab.Liquify
+                view.liquifyMode = ui.filter.liquifyMode.nativeId
+                view.liquifyRadiusPx = ui.filter.liquifyRadiusPx
+                view.liquifyStrength = ui.filter.liquifyStrength
+                view.liquifyDistortion = ui.filter.liquifyDistortion
+                view.onViewportChanged = { _, _, _, _, _, _ ->
+                    view.copyCanvasToScreenMatrix(guideMatrix)
+                    viewportTick++
+                }
                 view.onColorSampled = { argb ->
                     ui = ui.copy(eyedropperArmed = false).withColor(Color(argb))
                 }
@@ -199,6 +256,14 @@ fun ArtStudioScreen(
                 if (canvasView === view) canvasView = null
                 view.release()
             },
+        )
+
+        PerspectiveGuideOverlay(
+            mode = ui.guideMode,
+            canvasWidth = project.manifest.width.toFloat(),
+            canvasHeight = project.manifest.height.toFloat(),
+            canvasToScreen = guideMatrix,
+            viewportTick = viewportTick,
         )
 
         GlassColumn(
@@ -239,21 +304,42 @@ fun ArtStudioScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     StudioChip("Gallery", false) { leave() }
                     StudioChip("Actions", ui.popover == StudioPopover.Actions) {
+                        if (ui.effectActive) closeEffectSession(commit = false)
                         ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Actions))
+                    }
+                    StudioChip("FX", ui.popover == StudioPopover.Adjustments || ui.effectActive) {
+                        if (ui.effectActive) {
+                            closeEffectSession(commit = false)
+                        } else {
+                            canvasView?.beginEffectSession()
+                            ui = ui.copy(
+                                effectActive = true,
+                                popover = StudioPopover.Adjustments,
+                                filter = FilterDraft(),
+                            )
+                        }
+                    }
+                    StudioChip("Guides", ui.popover == StudioPopover.Guides || ui.guideMode != DrawingGuideMode.Off) {
+                        if (ui.effectActive) closeEffectSession(commit = false)
+                        ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Guides))
                     }
                     if (notice != null) Text(notice ?: "", color = Accent, fontSize = 12.sp)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StudioChip("Brush", ui.tool == StudioTool.Brush) {
+                    StudioChip("Brush", ui.tool == StudioTool.Brush && !ui.effectActive) {
+                        if (ui.effectActive) closeEffectSession(commit = false)
                         ui = ui.copy(tool = StudioTool.Brush, popover = null)
                     }
-                    StudioChip("Eraser", ui.tool == StudioTool.Eraser) {
+                    StudioChip("Eraser", ui.tool == StudioTool.Eraser && !ui.effectActive) {
+                        if (ui.effectActive) closeEffectSession(commit = false)
                         ui = ui.copy(tool = StudioTool.Eraser, popover = null)
                     }
                     StudioChip("Studio", ui.popover == StudioPopover.Brush) {
+                        if (ui.effectActive) closeEffectSession(commit = false)
                         ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Brush))
                     }
                     StudioChip("Layers", ui.popover == StudioPopover.Layers) {
+                        if (ui.effectActive) closeEffectSession(commit = false)
                         ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Layers))
                     }
                     Box(
@@ -262,7 +348,10 @@ fun ArtStudioScreen(
                             .clip(CircleShape)
                             .background(ui.color)
                             .border(1.dp, Color.White, CircleShape)
-                            .clickable { ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Color)) },
+                            .clickable {
+                                if (ui.effectActive) closeEffectSession(commit = false)
+                                ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Color))
+                            },
                     )
                     StudioChip("DBG", ui.debugOpen) { ui = ui.copy(debugOpen = !ui.debugOpen) }
                 }
@@ -285,6 +374,41 @@ fun ArtStudioScreen(
                     color = Muted,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+        }
+        if (ui.popover == StudioPopover.Guides) {
+            Popover(Modifier.align(Alignment.TopStart).padding(start = 112.dp, top = 78.dp).width(260.dp)) {
+                GuidesPanel(
+                    quickShapeEnabled = ui.quickShapeEnabled,
+                    guideMode = ui.guideMode,
+                    onToggleQuickShape = {
+                        ui = ui.copy(quickShapeEnabled = !ui.quickShapeEnabled)
+                    },
+                    onSelectGuide = { mode ->
+                        canvasView?.copyCanvasToScreenMatrix(guideMatrix)
+                        viewportTick++
+                        ui = ui.copy(guideMode = mode)
+                    },
+                )
+            }
+        }
+        if (ui.popover == StudioPopover.Adjustments) {
+            Popover(Modifier.align(Alignment.TopStart).padding(start = 112.dp, top = 78.dp).width(296.dp)) {
+                AdjustmentsPanel(
+                    draft = ui.filter,
+                    onUpdate = { next ->
+                        val switchedTab = next.tab != ui.filter.tab
+                        ui = ui.copy(filter = next)
+                        if (switchedTab && next.tab == EffectPanelTab.Liquify) {
+                            canvasView?.resetLiquifyPreview()
+                        } else if (next.tab != EffectPanelTab.Liquify) {
+                            pushFilterPreview(next)
+                        }
+                    },
+                    onResetLiquify = { canvasView?.resetLiquifyPreview() },
+                    onApply = { closeEffectSession(commit = true) },
+                    onCancel = { closeEffectSession(commit = false) },
                 )
             }
         }
