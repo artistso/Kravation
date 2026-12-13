@@ -145,7 +145,9 @@ the former layer selection and ordinary painting composition. Layers and their
 artwork persist through normal painting save and `.artdoc` export/import; the
 flipbook view is reopened manually and has no separate project metadata.
 
-Play is an approximate fixed 6 fps preview, not timed playback or export. This
+Play previews at selectable 6, 12, or 24 fps using monotonic elapsed time;
+late requests skip obsolete frames rather than building a backlog. Playback is
+not audio-synchronized, display-vsync scheduled, or an animation export. This
 is a limited prototype, **not** the separate cel store or a professional
 animation timeline: it has no holds, independent tracks, onion skin, audio,
 camera, animation/video export or per-frame PNG export. Existing layer caps

@@ -322,23 +322,29 @@ class LowLatencyCanvasView(
     private var retiringDocument = false
     private var changingFlipbook = false
     private var flipbookPlaying = false
+    private val flipbookPlaybackGate = FlipbookPlaybackGate()
 
     fun setFlipbookPlaying(playing: Boolean): Boolean {
         if (playing && (isDrawingStroke || isLiquifyDragging || fingerCandidate || retiringDocument || changingFlipbook)) return false
+        flipbookPlaybackGate.setPlaying(playing)
         flipbookPlaying = playing
         return true
     }
 
     // Commands run on the renderer thread, serialized with stroke commits.
-    fun changeFlipbookLayer(id: Int, onComplete: (Boolean) -> Unit) {
+    fun changeFlipbookLayer(id: Int, playback: Boolean = false, onComplete: (Boolean) -> Unit) {
         val renderer = frontBufferedRenderer
         if (renderer == null || retiringDocument || changingFlipbook || isDrawingStroke || isLiquifyDragging || fingerCandidate) {
             onComplete(false); return
         }
+        val token = if (playback) flipbookPlaybackGate.token() else null
+        if (playback && token == null) { onComplete(false); return }
         changingFlipbook = true
         renderer.execute {
-            val ok = nativeBridge.setFlipbookLayer(id)
-            publishLayersFromGlThread()
+            val ok = if (token != null) flipbookPlaybackGate.runIfCurrent(token) {
+                nativeBridge.setFlipbookLayer(id)
+            } else nativeBridge.setFlipbookLayer(id)
+            if (ok) publishLayersFromGlThread()
             mainHandler.post { changingFlipbook = false; onComplete(ok) }
         }
         renderer.renderMultiBufferedLayer(emptyBatchList)

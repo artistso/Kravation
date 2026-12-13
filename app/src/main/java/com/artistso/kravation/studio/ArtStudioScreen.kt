@@ -173,6 +173,7 @@ fun ArtStudioScreen(
     var retiring by remember { mutableStateOf(false) }
     var flipbookOpen by remember { mutableStateOf(false) }
     var flipbookPlaying by remember { mutableStateOf(false) }
+    var flipbookFps by remember { mutableIntStateOf(6) }
     val currentLayers by rememberUpdatedState(layers)
     var viewportTick by remember { mutableIntStateOf(0) }
     val brushPrefs = remember(context) { context.getSharedPreferences("brush_slots", android.content.Context.MODE_PRIVATE) }
@@ -274,11 +275,20 @@ fun ArtStudioScreen(
         }
     }
 
-    LaunchedEffect(flipbookPlaying, flipbookOpen) {
-        while (isActive && flipbookPlaying && flipbookOpen) {
-            delay(167) // Simple 6 fps preview, not a timed export.
-            val next = nextFlipbookFrame(currentLayers) ?: continue
-            canvasView?.changeFlipbookLayer(next) { }
+    LaunchedEffect(flipbookPlaying, flipbookOpen, flipbookFps) {
+        if (flipbookPlaying && flipbookOpen) {
+            val frames = flipbookFrames(currentLayers)
+            val initial = frames.indexOfFirst { it.selected }
+            val anchor = android.os.SystemClock.uptimeMillis()
+            while (isActive && flipbookPlaying && flipbookOpen) {
+                delay(16) // Recheck busy renderers without queueing old frames.
+                val index = flipbookFrameAt(initial, frames.size,
+                    android.os.SystemClock.uptimeMillis() - anchor, flipbookFps) ?: continue
+                val target = frames[index].id
+                if (currentLayers.firstOrNull { it.selected }?.id != target) {
+                    canvasView?.changeFlipbookLayer(target, playback = true) { }
+                }
+            }
         }
     }
 
@@ -831,7 +841,7 @@ fun ArtStudioScreen(
         }
         if (flipbookOpen) {
             LayerFlipbook(
-                layers = layers, playing = flipbookPlaying, notice = notice,
+                layers = layers, playing = flipbookPlaying, fps = flipbookFps, notice = notice,
                 modifier = Modifier.align(Alignment.BottomCenter)
                     .padding(start = with(density) { left.toDp() }, end = with(density) { (screenW - right).toDp() },
                         bottom = with(density) { (screenH - bottom).toDp() })
@@ -848,6 +858,10 @@ fun ArtStudioScreen(
                     if (flipbookPlaying) stopFlipbookPlayback()
                     else if (canvasView?.setFlipbookPlaying(true) == true) { notice = null; flipbookPlaying = true }
                     else notice = "Canvas busy"
+                },
+                onRate = {
+                    stopFlipbookPlayback()
+                    flipbookFps = when (flipbookFps) { 6 -> 12; 12 -> 24; else -> 6 }
                 },
                 onClose = { closeFlipbook() },
             )

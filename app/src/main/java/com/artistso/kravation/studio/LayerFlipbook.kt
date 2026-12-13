@@ -49,11 +49,20 @@ internal fun nextFlipbookFrame(layers: List<LayerSnapshot>): Int? {
     return frames[(current + 1).coerceAtLeast(0) % frames.size].id
 }
 
+// Preview timing uses elapsed monotonic time, so late render requests skip
+// obsolete frames rather than accumulating drift. The arithmetic stays bounded.
+internal fun flipbookFrameAt(start: Int, count: Int, elapsedMs: Long, fps: Int): Int? {
+    if (count <= 0 || start !in 0 until count || elapsedMs < 0 || fps !in 1..24) return null
+    val seconds = (elapsedMs / 1000) % count
+    val wholeFrames = (seconds * fps + (elapsedMs % 1000) * fps / 1000) % count
+    return ((start.toLong() + wholeFrames) % count).toInt()
+}
+
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun LayerFlipbook(
-    layers: List<LayerSnapshot>, playing: Boolean, notice: String?, modifier: Modifier = Modifier,
-    onSelect: (Int) -> Unit, onAdd: () -> Unit, onPlay: () -> Unit, onClose: () -> Unit,
+    layers: List<LayerSnapshot>, playing: Boolean, fps: Int, notice: String?, modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit, onAdd: () -> Unit, onPlay: () -> Unit, onRate: () -> Unit, onClose: () -> Unit,
 ) {
     Box(modifier.clip(HivePanelShape).background(HivePanelBrush).border(1.dp, HiveLine, HivePanelShape)) {
         Box(Modifier.matchParentSize().pointerInteropFilter { true })
@@ -64,6 +73,7 @@ internal fun LayerFlipbook(
                     fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     FlipbookAction(if (playing) "Pause" else "Play", onPlay)
+                    FlipbookAction("$fps fps", onRate)
                     FlipbookAction("+ Frame", onAdd)
                     FlipbookAction("Close", onClose)
                 }
