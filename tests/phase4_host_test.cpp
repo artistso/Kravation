@@ -219,6 +219,38 @@ void testPreviewAndImageImport() {
     fs::remove_all(root, ec);
 }
 
+void testMaskedSampleUsesMaskAlpha() {
+    const fs::path root = fs::temp_directory_path() / "kravation-phase4-mask";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    DocumentManifest meta;
+    meta.title = "Masked";
+    meta.width = 256;
+    meta.height = 256;
+    meta.dpi = 72.f;
+    meta.backgroundColor = "#000000";
+    LayerRecord paint;
+    paint.id = 1;
+    paint.name = "Paint";
+    paint.maskLayerId = 2;
+    LayerRecord mask;
+    mask.id = 2;
+    mask.name = "Mask";
+    meta.layers = {paint, mask};
+    DocumentSerializer store;
+    expect(store.create(root.string(), meta), "masked project is created");
+    const auto raw = solidTile(1.f, 0.f, 0.f, 1.f);
+    store.putTileLz4(1, 0, 0, UndoRedoManager::compressTileRaw(raw.data()));
+    float r = 1.f;
+    float g = 1.f;
+    float b = 1.f;
+    float a = 1.f;
+    expect(store.sampleLinear(4.f, 4.f, r, g, b, a), "masked sample reads the canvas");
+    expect(r < 0.05f && g < 0.05f && b < 0.05f, "a missing mask tile hides the paint");
+    store.close();
+    fs::remove_all(root, ec);
+}
+
 } // namespace
 
 int main() {
@@ -226,6 +258,7 @@ int main() {
     testManifestRoundTrip();
     testJournalZipAndRecovery();
     testPreviewAndImageImport();
+    testMaskedSampleUsesMaskAlpha();
     if (gFailures != 0) {
         std::cerr << gFailures << " failure(s)\n";
         return 1;

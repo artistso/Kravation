@@ -307,6 +307,15 @@ float linearToSrgbChannel(float c) {
     return 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
 }
 
+void strokePreviewColor(const ArtEngineContext& ctx, const BrushStyle& style, float out[4]) {
+    if (ctx.document.erasing()) {
+        ctx.document.backgroundLinear(out);
+        out[3] = style.color[3];
+    } else {
+        std::memcpy(out, style.color, sizeof(float) * 4);
+    }
+}
+
 int linearPremulToArgb(float r, float g, float b, float a) {
     a = std::clamp(a, 0.f, 1.f);
     if (a > 1e-5f) {
@@ -600,6 +609,8 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
 
     const uint32_t canvasW = ctx->canvasWidthPx();
     const uint32_t canvasH = ctx->canvasHeightPx();
+    float drawColor[4];
+    strokePreviewColor(*ctx, style, drawColor);
     float canvasOrtho[16];
     buildOrthoMatrix(
         canvasOrtho,
@@ -614,7 +625,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
             canvasW,
             canvasH,
             canvasOrtho,
-            style.color,
+            drawColor,
             style.grainContrast,
             style.grainBlend,
             style.shapeId,
@@ -648,7 +659,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
         static_cast<uint32_t>(bufferHeight),
         frontMvp,
         style.masterOpacity(),
-        style.color,
+        drawColor,
         style.grainContrast,
         style.grainBlend,
         style.shapeId,
@@ -658,7 +669,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDrawFrontBuffer(
         nib.x,
         nib.y,
         nib.width,
-        nib.height
+        nib.height,
+        ctx->document.erasing(),
+        ctx->committedCanvasSurface.glTexture
     );
 }
 
@@ -704,6 +717,8 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
         if (!ctx->stampScratch.empty()) {
             const uint32_t canvasW = ctx->canvasWidthPx();
             const uint32_t canvasH = ctx->canvasHeightPx();
+            float drawColor[4];
+            strokePreviewColor(*ctx, style, drawColor);
             float canvasOrtho[16];
             buildOrthoMatrix(
                 canvasOrtho,
@@ -717,7 +732,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
                 canvasW,
                 canvasH,
                 canvasOrtho,
-                style.color,
+                drawColor,
                 style.grainContrast,
                 style.grainBlend,
                 style.shapeId,
@@ -1181,7 +1196,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportArtdoc(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportRgba(
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeBeginImageImport(
     JNIEnv* env,
     jobject /*thiz*/,
     jlong /*handle*/,
@@ -1192,15 +1207,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportRgba(
     jstring profile,
     jstring title,
     jstring background,
-    jint maxLayers,
-    jbyteArray pixels
+    jint maxLayers
 ) {
-    if (directory == nullptr || pixels == nullptr || width <= 0 || height <= 0) return JNI_FALSE;
-    const jsize count = env->GetArrayLength(pixels);
-    const jsize need = width * height * 4;
-    if (count < need) return JNI_FALSE;
-    std::vector<uint8_t> rgba(static_cast<size_t>(need));
-    env->GetByteArrayRegion(pixels, 0, need, reinterpret_cast<jbyte*>(rgba.data()));
+    if (directory == nullptr || width <= 0 || height <= 0) return JNI_FALSE;
     DocumentManifest meta;
     meta.title = jstringToUtf(env, title);
     if (meta.title.empty()) meta.title = "Imported";
@@ -1212,13 +1221,33 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportRgba(
     meta.maxLayers = static_cast<uint32_t>(std::max(1, static_cast<int>(maxLayers)));
     meta.width = static_cast<uint32_t>(width);
     meta.height = static_cast<uint32_t>(height);
-    return DocumentSerializer::importRgba8888(
-        jstringToUtf(env, directory),
-        meta,
-        rgba.data(),
-        width,
-        height
-    ) ? JNI_TRUE : JNI_FALSE;
+    return DocumentSerializer::beginImageImport(jstringToUtf(env, directory), meta) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeImportImageTile(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong /*handle*/,
+    jint tx,
+    jint ty,
+    jint width,
+    jint height,
+    jbyteArray pixels
+) {
+    if (pixels == nullptr || width <= 0 || height <= 0 || width > 256 || height > 256) return JNI_FALSE;
+    const jsize need = width * height * 4;
+    if (env->GetArrayLength(pixels) < need) return JNI_FALSE;
+    std::vector<uint8_t> rgba(static_cast<size_t>(need));
+    env->GetByteArrayRegion(pixels, 0, need, reinterpret_cast<jbyte*>(rgba.data()));
+    return DocumentSerializer::importImageTile(tx, ty, rgba.data(), width, height) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeFinishImageImport(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong /*handle*/
+) {
+    DocumentSerializer::finishImageImport();
 }
 
 JNIEXPORT jintArray JNICALL

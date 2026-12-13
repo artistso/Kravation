@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Locale
 
 class Phase4StorageTest {
     @Test
@@ -155,5 +156,32 @@ class Phase4StorageTest {
         assertTrue(scanned[0].thumbnail?.name == "thumbnail.webp")
         assertTrue(File(dir, "tiles/L1_0_0.lz4").exists())
         root.deleteRecursively()
+    }
+
+    @Test
+    fun manifestDecimalsStayDottedWhenTheLocaleUsesCommas() {
+        val previous = Locale.getDefault()
+        Locale.setDefault(Locale.GERMANY)
+        try {
+            val json = ManifestCodec.write(
+                ArtManifest(
+                    title = "Locale",
+                    lastModifiedMs = 1L,
+                    width = 64,
+                    height = 64,
+                    dpi = 300f,
+                    colorProfile = ColorProfile.SRGB,
+                    backgroundColor = "#F0EDEA",
+                    maxLayers = 4,
+                    layers = listOf(LayerManifest(id = 1, name = "Layer 1", opacity = 0.5f)),
+                ),
+            )
+            assertTrue(json.contains("\"opacity\": 0.500000"))
+            assertTrue(json.contains("\"dpi\": 300.0000"))
+            assertFalse(json.contains("0,5"))
+            assertNotNull(ManifestCodec.parse(json))
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 }

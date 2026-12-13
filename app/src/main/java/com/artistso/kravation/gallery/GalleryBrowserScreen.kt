@@ -505,20 +505,9 @@ private fun importBitmap(
     }) ?: return false
     val width = bitmap.width
     val height = bitmap.height
-    val pixels = IntArray(width * height)
-    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-    bitmap.recycle()
-    val rgba = ByteArray(width * height * 4)
-    for (i in pixels.indices) {
-        val color = pixels[i]
-        rgba[i * 4] = ((color shr 16) and 0xFF).toByte()
-        rgba[i * 4 + 1] = ((color shr 8) and 0xFF).toByte()
-        rgba[i * 4 + 2] = (color and 0xFF).toByte()
-        rgba[i * 4 + 3] = ((color ushr 24) and 0xFF).toByte()
-    }
     val dpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(72)
     val layers = CanvasBudgetCalculator.maxLayers(totalMem, width, height).coerceAtMost(24)
-    return bridge.importRgba(
+    val started = bridge.beginImageImport(
         directory = dest.absolutePath,
         width = width,
         height = height,
@@ -527,6 +516,45 @@ private fun importBitmap(
         title = "Imported",
         backgroundColor = CanvasPresets.PAPER,
         maxLayers = layers,
-        rgba = rgba,
     )
+    if (!started) {
+        bitmap.recycle()
+        return false
+    }
+    val tile = 256
+    val pixels = IntArray(tile * tile)
+    val rgba = ByteArray(tile * tile * 4)
+    var ok = true
+    var ty = 0
+    while (ok && ty * tile < height) {
+        var tx = 0
+        val tileH = minOf(tile, height - ty * tile)
+        while (ok && tx * tile < width) {
+            val tileW = minOf(tile, width - tx * tile)
+            bitmap.getPixels(pixels, 0, tile, tx * tile, ty * tile, tileW, tileH)
+            var paint = false
+            var i = 0
+            for (row in 0 until tileH) {
+                val rowStart = row * tile
+                for (col in 0 until tileW) {
+                    val color = pixels[rowStart + col]
+                    val alpha = (color ushr 24) and 0xFF
+                    rgba[i] = ((color shr 16) and 0xFF).toByte()
+                    rgba[i + 1] = ((color shr 8) and 0xFF).toByte()
+                    rgba[i + 2] = (color and 0xFF).toByte()
+                    rgba[i + 3] = alpha.toByte()
+                    if (alpha != 0) paint = true
+                    i += 4
+                }
+            }
+            if (paint && !bridge.importImageTile(tx, ty, tileW, tileH, rgba)) {
+                ok = false
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    bitmap.recycle()
+    bridge.finishImageImport()
+    return ok
 }

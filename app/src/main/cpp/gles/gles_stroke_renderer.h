@@ -101,7 +101,9 @@ public:
         int scissorX,
         int scissorY,
         int scissorW,
-        int scissorH
+        int scissorH,
+        bool eraseToBackground,
+        GLuint committedCanvasTexture
     );
 
     void renderCommittedCanvasToTarget(

@@ -346,7 +346,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return h != 0L && nativeImportArtdoc(h, zipPath, destDirectory)
     }
 
-    fun importRgba(
+    fun beginImageImport(
         directory: String,
         width: Int,
         height: Int,
@@ -355,12 +355,21 @@ class NativeRendererBridge(assetManager: AssetManager) {
         title: String,
         backgroundColor: String,
         maxLayers: Int,
-        rgba: ByteArray,
     ): Boolean {
         val h = nativeHandle
-        return h != 0L && nativeImportRgba(
-            h, directory, width, height, dpi, colorProfile, title, backgroundColor, maxLayers, rgba
+        return h != 0L && nativeBeginImageImport(
+            h, directory, width, height, dpi, colorProfile, title, backgroundColor, maxLayers
         )
+    }
+
+    fun importImageTile(tx: Int, ty: Int, width: Int, height: Int, rgba: ByteArray): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeImportImageTile(h, tx, ty, width, height, rgba)
+    }
+
+    fun finishImageImport() {
+        val h = nativeHandle
+        if (h != 0L) nativeFinishImageImport(h)
     }
 
     fun renderPreview(edge: Int): IntArray? {
@@ -483,7 +492,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeExportPng(handle: Long, destPath: String): Boolean
     private external fun nativeExportDirectory(handle: Long, directory: String, destPath: String): Boolean
     private external fun nativeImportArtdoc(handle: Long, zipPath: String, destDirectory: String): Boolean
-    private external fun nativeImportRgba(
+    private external fun nativeBeginImageImport(
         handle: Long,
         directory: String,
         width: Int,
@@ -493,8 +502,16 @@ class NativeRendererBridge(assetManager: AssetManager) {
         title: String,
         backgroundColor: String,
         maxLayers: Int,
+    ): Boolean
+    private external fun nativeImportImageTile(
+        handle: Long,
+        tx: Int,
+        ty: Int,
+        width: Int,
+        height: Int,
         rgba: ByteArray,
     ): Boolean
+    private external fun nativeFinishImageImport(handle: Long)
     private external fun nativeRenderPreview(handle: Long, edge: Int): IntArray?
     private external fun nativeSampleColor(handle: Long, x: Float, y: Float): Int
     private external fun nativeSetErasing(handle: Long, erasing: Boolean)

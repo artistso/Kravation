@@ -90,6 +90,11 @@ public:
         int height
     );
 
+    // Image import in 256px tiles so a full-resolution decode is never copied across JNI.
+    static bool beginImageImport(const std::string& directory, const DocumentManifest& meta);
+    static bool importImageTile(int tx, int ty, const uint8_t* rgba, int width, int height);
+    static void finishImageImport();
+
 private:
     struct State;
     State* state_;

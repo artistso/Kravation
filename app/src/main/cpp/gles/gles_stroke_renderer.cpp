@@ -397,11 +397,13 @@ void GlesStrokeRenderer::presentActiveStrokeToFrontBuffer(
     int shapeId,
     int grainId,
     const std::vector<BrushStampInstance>& predictedStamps,
-    bool scissorPredicted,
+        bool scissorPredicted,
     int scissorX,
     int scissorY,
     int scissorW,
-    int scissorH
+    int scissorH,
+    bool eraseToBackground,
+    GLuint committedCanvasTexture
 ) {
     glBindFramebuffer(GL_FRAMEBUFFER, frontTargetFbo);
     glViewport(0, 0, static_cast<GLsizei>(frontBufferW), static_cast<GLsizei>(frontBufferH));
@@ -411,21 +413,29 @@ void GlesStrokeRenderer::presentActiveStrokeToFrontBuffer(
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    if (strokeTexture != 0 && blitProgram_ != 0 && logicalW > 0 && logicalH > 0) {
+    auto blitLayer = [&](GLuint texture, float isolate) {
+        if (texture == 0 || blitProgram_ == 0 || logicalW == 0 || logicalH == 0) return;
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(blitProgram_);
         glBindVertexArray(blitVao_);
         glUniformMatrix4fv(locBlitViewProj_, 1, GL_FALSE, frontViewProj);
         glUniform2f(locBlitCanvasSize_, static_cast<float>(logicalW), static_cast<float>(logicalH));
-        glUniform1f(locBlitIsolate_, isolateOpacity);
+        glUniform1f(locBlitIsolate_, isolate);
         glUniform1f(locBlitZoom_, 0.0f);
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, strokeTexture);
+        glBindTexture(GL_TEXTURE_2D, texture);
         glUniform1i(locBlitCanvasTex_, 0);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindVertexArray(0);
+    };
+
+    // Eraser dabs are paper-colored. Lay the committed canvas down first so source-over
+    // paints the background through the stroke instead of a colored mark.
+    if (eraseToBackground) {
+        blitLayer(committedCanvasTexture, 1.0f);
     }
+    blitLayer(strokeTexture, isolateOpacity);
 
     if (!predictedStamps.empty() && scissorPredicted && scissorW > 0 && scissorH > 0) {
         glEnable(GL_BLEND);

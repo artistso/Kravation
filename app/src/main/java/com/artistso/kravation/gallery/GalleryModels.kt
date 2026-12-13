@@ -1,6 +1,7 @@
 package com.artistso.kravation.gallery
 
 import java.io.File
+import java.util.Locale
 
 enum class ColorProfile(val wire: String, val label: String) {
     DISPLAY_P3("DISPLAY_P3", "Display P3"),
@@ -88,7 +89,7 @@ object ManifestCodec {
             """    {
       "id": ${layer.id},
       "name": "${escape(layer.name)}",
-      "opacity": ${"%.6f".format(layer.opacity)},
+      "opacity": ${String.format(Locale.US, "%.6f", layer.opacity)},
       "blendMode": "${escape(layer.blendMode)}",
       "visible": ${layer.visible},
       "alphaLock": ${layer.alphaLock},
@@ -104,7 +105,7 @@ object ManifestCodec {
   "canvas": {
     "width": ${manifest.width},
     "height": ${manifest.height},
-    "dpi": ${"%.4f".format(manifest.dpi)},
+    "dpi": ${String.format(Locale.US, "%.4f", manifest.dpi)},
     "colorProfile": "${escape(manifest.colorProfile.wire)}",
     "backgroundColor": "${escape(manifest.backgroundColor)}",
     "tileSize": ${manifest.tileSize},

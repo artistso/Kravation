@@ -80,6 +80,13 @@ public:
     std::vector<uint8_t> renderPreviewRgba(int edge) const;
     bool sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const;
     void setErasing(bool erasing) { eraseStrokes_ = erasing; }
+    bool erasing() const { return eraseStrokes_; }
+    void backgroundLinear(float out[4]) const {
+        out[0] = bgR_;
+        out[1] = bgG_;
+        out[2] = bgB_;
+        out[3] = bgA_;
+    }
     bool setTitle(const std::string& title);
     bool renameLayer(uint32_t id, const std::string& name);
     uint32_t duplicateLayer(VulkanContext& vk, uint32_t id);

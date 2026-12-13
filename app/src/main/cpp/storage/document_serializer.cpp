@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -1434,6 +1435,14 @@ bool DocumentSerializer::sampleLinear(float x, float y, float& r, float& g, floa
         if (decoded[i].present) {
             item.color = loadTilePixel(decoded[i].raw.data(), lx, ly);
         }
+        if (layer.maskLayerId != kNoLayerId) {
+            item.mask = 0.f;
+            for (size_t m = 0; m < snapshot.layers.size(); ++m) {
+                if (snapshot.layers[m].id != layer.maskLayerId || !decoded[m].present) continue;
+                item.mask = loadTilePixel(decoded[m].raw.data(), lx, ly).a;
+                break;
+            }
+        }
         stack.push_back(item);
     }
     const Premul out = compositePixel(backgroundPremul(snapshot), stack);
@@ -1506,4 +1515,76 @@ bool DocumentSerializer::importRgba8888(
     store.flush();
     store.close();
     return true;
+}
+
+namespace {
+
+std::mutex gImportMu;
+std::unique_ptr<DocumentSerializer> gImportStore;
+uint32_t gImportLayer = 1;
+
+} // namespace
+
+bool DocumentSerializer::beginImageImport(const std::string& directory, const DocumentManifest& meta) {
+    std::lock_guard<std::mutex> lock(gImportMu);
+    if (gImportStore) {
+        gImportStore->close();
+        gImportStore.reset();
+    }
+    if (meta.width == 0 || meta.height == 0 || meta.width > 8192 || meta.height > 8192) {
+        return false;
+    }
+    auto store = std::make_unique<DocumentSerializer>();
+    DocumentManifest manifest = meta;
+    manifest.formatVersion = 1;
+    manifest.tileSize = TILE_SIZE;
+    if (manifest.layers.empty()) {
+        LayerRecord layer;
+        layer.id = 1;
+        layer.name = "Layer 1";
+        manifest.layers.push_back(layer);
+    }
+    if (!store->create(directory, manifest)) {
+        return false;
+    }
+    gImportLayer = manifest.layers.front().id;
+    gImportStore = std::move(store);
+    return true;
+}
+
+bool DocumentSerializer::importImageTile(int tx, int ty, const uint8_t* rgba, int width, int height) {
+    std::lock_guard<std::mutex> lock(gImportMu);
+    if (!gImportStore || rgba == nullptr || width <= 0 || height <= 0 ||
+        width > static_cast<int>(TILE_SIZE) || height > static_cast<int>(TILE_SIZE)) {
+        return false;
+    }
+    std::vector<uint8_t> raw(TILE_BYTE_SIZE, 0);
+    bool paint = false;
+    for (int ly = 0; ly < height; ++ly) {
+        for (int lx = 0; lx < width; ++lx) {
+            const uint8_t* p = rgba + (static_cast<size_t>(ly) * static_cast<size_t>(width) + static_cast<size_t>(lx)) * 4u;
+            const float a = p[3] / 255.f;
+            if (a <= kEmptyAlphaEpsilon) continue;
+            Premul color;
+            color.r = srgbChannelToLinear(p[0] / 255.f) * a;
+            color.g = srgbChannelToLinear(p[1] / 255.f) * a;
+            color.b = srgbChannelToLinear(p[2] / 255.f) * a;
+            color.a = a;
+            storeTilePixel(raw, lx, ly, color);
+            paint = true;
+        }
+    }
+    if (!paint) return true;
+    std::vector<char> lz4 = UndoRedoManager::compressTileRaw(raw.data());
+    if (lz4.empty()) return false;
+    gImportStore->putTileLz4(gImportLayer, tx, ty, std::move(lz4));
+    return true;
+}
+
+void DocumentSerializer::finishImageImport() {
+    std::lock_guard<std::mutex> lock(gImportMu);
+    if (!gImportStore) return;
+    gImportStore->flush();
+    gImportStore->close();
+    gImportStore.reset();
 }
