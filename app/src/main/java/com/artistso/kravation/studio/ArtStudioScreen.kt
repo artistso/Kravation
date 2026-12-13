@@ -43,8 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -71,7 +69,6 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.atan2
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 private val Glass = Color(0xEB1A1C22)
@@ -98,8 +95,6 @@ fun ArtStudioScreen(
     var undoCount by remember { mutableIntStateOf(0) }
     var redoCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var filterArmed by remember { mutableStateOf(false) }
-    var liquifyArmed by remember { mutableStateOf(false) }
 
     val exportDoc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -127,64 +122,6 @@ fun ArtStudioScreen(
         }
     }
 
-    fun selectTool(next: StudioTool) {
-        val prev = ui.tool
-        if (prev == StudioTool.Liquify && next != StudioTool.Liquify && liquifyArmed) {
-            liquifyArmed = false
-            canvasView?.runGl { nativeBridge.cancelLiquify() }
-        }
-        if (next == StudioTool.Liquify && prev != StudioTool.Liquify) {
-            liquifyArmed = true
-            canvasView?.runGl { nativeBridge.beginLiquify() }
-        }
-        val popover = when {
-            next == StudioTool.Liquify -> StudioPopover.Liquify
-            ui.popover == StudioPopover.Liquify -> null
-            else -> ui.popover
-        }
-        ui = ui.copy(tool = next, popover = popover)
-    }
-
-    fun closeFilters(cancel: Boolean) {
-        if (cancel && filterArmed) canvasView?.runGl { nativeBridge.cancelFilter() }
-        filterArmed = false
-        ui = ui.copy(popover = null)
-    }
-
-    fun openFilters() {
-        if (ui.popover == StudioPopover.Filters) {
-            closeFilters(cancel = true)
-            return
-        }
-        filterArmed = true
-        canvasView?.runGl { nativeBridge.beginFilter() }
-        ui = ui.copy(popover = StudioPopover.Filters)
-    }
-
-    fun previewFilter(next: CanvasUiState) {
-        ui = next
-        val kind = when (next.filterKind) {
-            FilterKind.Hsb -> 0
-            FilterKind.Blur -> 1
-            FilterKind.Halftone -> 2
-            FilterKind.Chroma -> 3
-        }
-        canvasView?.runGl {
-            nativeBridge.previewFilter(
-                kind,
-                next.hue,
-                next.saturation,
-                next.brightness,
-                next.curveShadows,
-                next.curveMids,
-                next.curveHighlights,
-                next.blurRadius,
-                next.halftoneCell,
-                next.chromaPx,
-            )
-        }
-    }
-
     fun leave() {
         val webp = encodeThumbnail(nativeBridge)
         canvasView?.retireDocument(webp) ?: nativeBridge.retireDocument(webp)
@@ -202,10 +139,7 @@ fun ArtStudioScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(
-        ui.tool, ui.sizePx, ui.opacity, ui.spacing, ui.hardness, ui.pressure, ui.color, ui.presetName,
-        ui.quickShape, ui.guide, ui.assisted, ui.fillThreshold,
-    ) {
+    LaunchedEffect(ui.tool, ui.sizePx, ui.opacity, ui.spacing, ui.hardness, ui.pressure, ui.color, ui.presetName) {
         val preset = CanvasUiState.presets.firstOrNull { it.name == ui.presetName } ?: CanvasUiState.presets.first()
         val curves = FloatArray(8)
         val response = ui.pressure.coerceIn(0f, 1f)
@@ -230,16 +164,6 @@ fun ArtStudioScreen(
             opacity = ui.opacity,
         )
         canvasView?.setEraser(ui.tool == StudioTool.Eraser)
-        canvasView?.inputMode = when (ui.tool) {
-            StudioTool.Lasso -> 2
-            StudioTool.RectSelect -> 3
-            StudioTool.Fill -> 4
-            StudioTool.Liquify -> 5
-            StudioTool.Brush, StudioTool.Eraser -> 0
-        }
-        canvasView?.quickShapeEnabled = ui.quickShape
-        canvasView?.fillThreshold = ui.fillThreshold
-        nativeBridge.setGuide(ui.guide.ordinal, ui.assisted)
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF101114))) {
@@ -261,46 +185,6 @@ fun ArtStudioScreen(
                     undoCount = undo
                     redoCount = redo
                 }
-                view.onLassoFinished = { points ->
-                    val op = ui.selectionOp.ordinal
-                    view.runGl { nativeBridge.selectPolygon(points, op) }
-                    view.setSelectionAnimating(true)
-                }
-                view.onRectFinished = { x0, y0, x1, y1 ->
-                    val op = ui.selectionOp.ordinal
-                    view.runGl { nativeBridge.selectRect(x0, y0, x1, y1, op) }
-                    view.setSelectionAnimating(true)
-                }
-                view.onFillDown = { x, y ->
-                    val color = ui.color
-                    val threshold = ui.fillThreshold
-                    view.runGl {
-                        nativeBridge.beginFill(
-                            x, y,
-                            linearChannel(color.red),
-                            linearChannel(color.green),
-                            linearChannel(color.blue),
-                            color.alpha * ui.opacity,
-                            threshold,
-                        )
-                    }
-                }
-                view.onFillThreshold = { threshold ->
-                    ui = ui.copy(fillThreshold = threshold)
-                    view.runGl { nativeBridge.previewFill(threshold) }
-                }
-                view.onFillUp = {
-                    view.runGl { nativeBridge.commitFill() }
-                }
-                view.onPhase5Cancel = {
-                    if (ui.tool == StudioTool.Fill) view.runGl { nativeBridge.cancelFill() }
-                }
-                view.onLiquifyDrag = { x, y, dx, dy ->
-                    val mode = ui.liquifyMode.ordinal
-                    val radius = ui.liquifyRadius
-                    val strength = ui.liquifyStrength
-                    view.runGl { nativeBridge.dragLiquify(mode, x, y, dx, dy, radius, strength) }
-                }
                 view.onLayersChanged = { incoming ->
                     val next = names.toMutableMap()
                     incoming.forEach { layer ->
@@ -320,27 +204,25 @@ fun ArtStudioScreen(
         GlassColumn(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 12.dp, top = 108.dp, bottom = 16.dp)
-                .width(108.dp)
+                .padding(start = 12.dp, top = 72.dp, bottom = 16.dp)
+                .width(92.dp)
                 .fillMaxHeight(),
-            fillHeight = true,
         ) {
-            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                VerticalMeter(
-                    label = "Size",
-                    valueText = "${ui.sizePx.roundToInt()}",
-                    fraction = CanvasUiState.sizeToSlider(ui.sizePx),
-                    onFraction = { ui = ui.copy(sizePx = CanvasUiState.sliderToSize(it)) },
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                )
-                VerticalMeter(
-                    label = "Op",
-                    valueText = "${(ui.opacity * 100).roundToInt()}",
-                    fraction = ((ui.opacity - 0.02f) / 0.98f).coerceIn(0f, 1f),
-                    onFraction = { ui = ui.copy(opacity = 0.02f + it.coerceIn(0f, 1f) * 0.98f) },
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                )
-            }
+            Text("Size", color = Muted, fontSize = 11.sp)
+            Text("${ui.sizePx.roundToInt()}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Slider(
+                value = CanvasUiState.sizeToSlider(ui.sizePx),
+                onValueChange = { ui = ui.copy(sizePx = CanvasUiState.sliderToSize(it)) },
+                colors = sliderColors(),
+            )
+            Text("Opacity", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+            Text("${(ui.opacity * 100).roundToInt()}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Slider(
+                value = ui.opacity,
+                onValueChange = { ui = ui.copy(opacity = it.coerceIn(0.02f, 1f)) },
+                valueRange = 0.02f..1f,
+                colors = sliderColors(),
+            )
             StudioChip("Pick", ui.eyedropperArmed) { ui = ui.copy(eyedropperArmed = !ui.eyedropperArmed) }
             StudioChip("Undo", undoCount > 0) { canvasView?.requestUndo() }
             StudioChip("Redo", redoCount > 0) { canvasView?.requestRedo() }
@@ -353,19 +235,6 @@ fun ArtStudioScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 112.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-                StudioChip("Lasso", ui.tool == StudioTool.Lasso) { selectTool(StudioTool.Lasso) }
-                StudioChip("Rect", ui.tool == StudioTool.RectSelect) { selectTool(StudioTool.RectSelect) }
-                StudioChip("Fill", ui.tool == StudioTool.Fill) { selectTool(StudioTool.Fill) }
-                StudioChip("Warp", ui.tool == StudioTool.Liquify) { selectTool(StudioTool.Liquify) }
-                StudioChip("FX", ui.popover == StudioPopover.Filters) { openFilters() }
-                StudioChip("Guide", ui.popover == StudioPopover.Guides || ui.guide != GuideKind.Off) {
-                    ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Guides))
-                }
-                StudioChip("Sel", ui.popover == StudioPopover.Select) {
-                    ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Select))
-                }
-            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     StudioChip("Gallery", false) { leave() }
@@ -375,8 +244,12 @@ fun ArtStudioScreen(
                     if (notice != null) Text(notice ?: "", color = Accent, fontSize = 12.sp)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StudioChip("Brush", ui.tool == StudioTool.Brush) { selectTool(StudioTool.Brush) }
-                    StudioChip("Eraser", ui.tool == StudioTool.Eraser) { selectTool(StudioTool.Eraser) }
+                    StudioChip("Brush", ui.tool == StudioTool.Brush) {
+                        ui = ui.copy(tool = StudioTool.Brush, popover = null)
+                    }
+                    StudioChip("Eraser", ui.tool == StudioTool.Eraser) {
+                        ui = ui.copy(tool = StudioTool.Eraser, popover = null)
+                    }
                     StudioChip("Studio", ui.popover == StudioPopover.Brush) {
                         ui = ui.copy(popover = toggle(ui.popover, StudioPopover.Brush))
                     }
@@ -445,91 +318,6 @@ fun ArtStudioScreen(
                 )
             }
         }
-        if (ui.popover == StudioPopover.Select) {
-            Popover(Modifier.align(Alignment.TopStart).padding(start = 128.dp, top = 112.dp).width(240.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioChip("New", ui.selectionOp == SelectionOp.Replace) { ui = ui.copy(selectionOp = SelectionOp.Replace) }
-                    StudioChip("Add", ui.selectionOp == SelectionOp.Add) { ui = ui.copy(selectionOp = SelectionOp.Add) }
-                    StudioChip("Sub", ui.selectionOp == SelectionOp.Subtract) { ui = ui.copy(selectionOp = SelectionOp.Subtract) }
-                }
-                ActionRow("Invert") {
-                    canvasView?.runGl { nativeBridge.invertSelection() }
-                    canvasView?.setSelectionAnimating(true)
-                }
-                ActionRow("Clear") {
-                    canvasView?.runGl { nativeBridge.clearSelection() }
-                    canvasView?.setSelectionAnimating(false)
-                }
-            }
-        }
-        if (ui.popover == StudioPopover.Liquify) {
-            Popover(Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 112.dp).width(260.dp)) {
-                LiquifyMode.entries.forEach { mode ->
-                    StudioChip(liquifyLabel(mode), ui.liquifyMode == mode) { ui = ui.copy(liquifyMode = mode) }
-                }
-                LabeledSlider("Radius", ui.liquifyRadius, 8f, 400f) { ui = ui.copy(liquifyRadius = it) }
-                LabeledSlider("Strength", ui.liquifyStrength, 0.02f, 1f) { ui = ui.copy(liquifyStrength = it) }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioChip("Apply", false) {
-                        liquifyArmed = false
-                        canvasView?.runGl { nativeBridge.applyLiquify() }
-                        ui = ui.copy(tool = StudioTool.Brush, popover = null)
-                    }
-                    StudioChip("Reset", false) { canvasView?.runGl { nativeBridge.resetLiquify() } }
-                    StudioChip("Cancel", false) {
-                        liquifyArmed = false
-                        canvasView?.runGl { nativeBridge.cancelLiquify() }
-                        ui = ui.copy(tool = StudioTool.Brush, popover = null)
-                    }
-                }
-            }
-        }
-        if (ui.popover == StudioPopover.Filters) {
-            Popover(Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 112.dp).width(280.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioChip("HSB", ui.filterKind == FilterKind.Hsb) { ui = ui.copy(filterKind = FilterKind.Hsb) }
-                    StudioChip("Blur", ui.filterKind == FilterKind.Blur) { ui = ui.copy(filterKind = FilterKind.Blur) }
-                    StudioChip("Dot", ui.filterKind == FilterKind.Halftone) { ui = ui.copy(filterKind = FilterKind.Halftone) }
-                    StudioChip("RGB", ui.filterKind == FilterKind.Chroma) { ui = ui.copy(filterKind = FilterKind.Chroma) }
-                }
-                when (ui.filterKind) {
-                    FilterKind.Hsb -> {
-                        LabeledSlider("Hue", ui.hue, -180f, 180f) { previewFilter(ui.copy(hue = it)) }
-                        LabeledSlider("Sat", ui.saturation, -1f, 1f) { previewFilter(ui.copy(saturation = it)) }
-                        LabeledSlider("Bright", ui.brightness, -1f, 1f) { previewFilter(ui.copy(brightness = it)) }
-                        LabeledSlider("Shadow", ui.curveShadows, -0.5f, 0.5f) { previewFilter(ui.copy(curveShadows = it)) }
-                        LabeledSlider("Mid", ui.curveMids, -0.5f, 0.5f) { previewFilter(ui.copy(curveMids = it)) }
-                        LabeledSlider("High", ui.curveHighlights, -0.5f, 0.5f) { previewFilter(ui.copy(curveHighlights = it)) }
-                    }
-                    FilterKind.Blur -> LabeledSlider("Radius", ui.blurRadius, 0f, 32f) { previewFilter(ui.copy(blurRadius = it)) }
-                    FilterKind.Halftone -> LabeledSlider("Cell", ui.halftoneCell, 3f, 24f) { previewFilter(ui.copy(halftoneCell = it)) }
-                    FilterKind.Chroma -> LabeledSlider("Split", ui.chromaPx, 0f, 16f) { previewFilter(ui.copy(chromaPx = it)) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioChip("Apply", false) {
-                        filterArmed = false
-                        canvasView?.runGl { nativeBridge.applyFilter() }
-                        ui = ui.copy(popover = null)
-                    }
-                    StudioChip("Cancel", false) { closeFilters(cancel = true) }
-                }
-            }
-        }
-        if (ui.popover == StudioPopover.Guides) {
-            Popover(Modifier.align(Alignment.TopCenter).padding(top = 112.dp).width(280.dp)) {
-                StudioChip("QuickShape", ui.quickShape) { ui = ui.copy(quickShape = !ui.quickShape) }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioChip("1 pt", ui.guide == GuideKind.OnePoint) { ui = ui.copy(guide = GuideKind.OnePoint) }
-                    StudioChip("2 pt", ui.guide == GuideKind.TwoPoint) { ui = ui.copy(guide = GuideKind.TwoPoint) }
-                    StudioChip("3 pt", ui.guide == GuideKind.ThreePoint) { ui = ui.copy(guide = GuideKind.ThreePoint) }
-                    StudioChip("Ortho", ui.guide == GuideKind.Orthographic) { ui = ui.copy(guide = GuideKind.Orthographic) }
-                }
-                StudioChip("Off", ui.guide == GuideKind.Off) { ui = ui.copy(guide = GuideKind.Off, assisted = false) }
-                StudioChip("Assisted", ui.assisted) {
-                    ui = ui.copy(assisted = !ui.assisted, guide = if (!ui.assisted && ui.guide == GuideKind.Off) GuideKind.OnePoint else ui.guide)
-                }
-            }
-        }
         if (ui.popover == StudioPopover.Color) {
             Popover(Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 78.dp).width(280.dp)) {
                 ColorEditor(color = ui.color, recent = ui.recentColors) { ui = ui.withColor(it) }
@@ -543,7 +331,7 @@ fun ArtStudioScreen(
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun GlassColumn(modifier: Modifier, fillHeight: Boolean = false, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+private fun GlassColumn(modifier: Modifier, content: @Composable () -> Unit) {
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
@@ -552,7 +340,7 @@ private fun GlassColumn(modifier: Modifier, fillHeight: Boolean = false, content
     ) {
         Box(Modifier.matchParentSize().pointerInteropFilter { true })
         Column(
-            modifier = Modifier.padding(10.dp).then(if (fillHeight) Modifier.fillMaxHeight() else Modifier),
+            modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) { content() }
     }
@@ -752,61 +540,6 @@ private fun ColorEditor(color: Color, recent: List<Color>, onColor: (Color) -> U
                     .clickable { onColor(swatch) },
             )
         }
-    }
-}
-
-@Composable
-private fun VerticalMeter(
-    label: String,
-    valueText: String,
-    fraction: Float,
-    onFraction: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = Muted, fontSize = 11.sp)
-        Text(valueText, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        Box(
-            Modifier
-                .padding(top = 6.dp)
-                .weight(1f)
-                .fillMaxWidth()
-                .pointerInput(Unit) {
-                    detectDragGestures { change, _ ->
-                        val next = (1f - change.position.y / size.height.toFloat()).coerceIn(0f, 1f)
-                        onFraction(next)
-                    }
-                },
-        ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val cx = size.width / 2f
-                val clamped = fraction.coerceIn(0f, 1f)
-                drawRoundRect(
-                    color = Color(0x33FFFFFF),
-                    topLeft = Offset(cx - 2.dp.toPx(), 0f),
-                    size = androidx.compose.ui.geometry.Size(4.dp.toPx(), size.height),
-                    cornerRadius = CornerRadius(2.dp.toPx()),
-                )
-                val y = ((1f - clamped) * size.height).coerceIn(8.dp.toPx(), size.height - 8.dp.toPx())
-                drawCircle(color = Accent, radius = 7.dp.toPx(), center = Offset(cx, y))
-            }
-        }
-    }
-}
-
-private fun linearChannel(c: Float): Float {
-    val clamped = c.coerceIn(0f, 1f)
-    return if (clamped <= 0.04045f) clamped / 12.92f else ((clamped + 0.055f) / 1.055f).pow(2.4f)
-}
-
-private fun liquifyLabel(mode: LiquifyMode): String {
-    return when (mode) {
-        LiquifyMode.Push -> "Push"
-        LiquifyMode.TwirlCW -> "Twirl+"
-        LiquifyMode.TwirlCCW -> "Twirl-"
-        LiquifyMode.Pinch -> "Pinch"
-        LiquifyMode.Expand -> "Expand"
-        LiquifyMode.Reconstruct -> "Rebuild"
     }
 }
 

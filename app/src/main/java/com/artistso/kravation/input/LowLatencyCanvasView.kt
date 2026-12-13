@@ -87,23 +87,7 @@ class LowLatencyCanvasView(
     @Volatile
     var eyedropperArmed: Boolean = false
 
-    @Volatile
-    var inputMode: Int = 0
-
-    @Volatile
-    var quickShapeEnabled: Boolean = false
-
-    @Volatile
-    var fillThreshold: Float = 0.08f
-
     var onColorSampled: ((argb: Int) -> Unit)? = null
-    var onLassoFinished: ((FloatArray) -> Unit)? = null
-    var onRectFinished: ((Float, Float, Float, Float) -> Unit)? = null
-    var onFillDown: ((Float, Float) -> Unit)? = null
-    var onFillThreshold: ((Float) -> Unit)? = null
-    var onFillUp: (() -> Unit)? = null
-    var onPhase5Cancel: (() -> Unit)? = null
-    var onLiquifyDrag: ((Float, Float, Float, Float) -> Unit)? = null
 
     var documentCanvasWidth: Int = 0
         private set
@@ -114,20 +98,6 @@ class LowLatencyCanvasView(
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeIsStylus: Boolean = false
     private var isDrawingStroke: Boolean = false
-    private var phase5Pointer = false
-    private var shapeLocked = false
-    private val quickPoints = ArrayList<Float>(256)
-    private var dwellX = 0f
-    private var dwellY = 0f
-    private var gestureStartX = 0f
-    private var gestureStartY = 0f
-    private var gestureLastX = 0f
-    private var gestureLastY = 0f
-    private var screenDownX = 0f
-    private var fillAnchorThreshold = 0.08f
-    private val gesturePoints = ArrayList<Float>(512)
-    private var antsActive = false
-    private var antPhase = 0f
 
     private var fingerCandidate = false
     private var pendingScreenX = 0f
@@ -149,17 +119,6 @@ class LowLatencyCanvasView(
     private var lastLayerGeneration = -1
     private val layerScratch = IntArray(NativeRendererBridge.MAX_LAYERS * NativeRendererBridge.LAYER_STRIDE)
     private var viewportRedrawPosted = false
-
-    private val dwellRunnable = Runnable { tryLockQuickShape() }
-    private val antTick = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!antsActive) return
-            antPhase += 0.085f
-            nativeBridge.setAntPhase(antPhase)
-            frontBufferedRenderer?.renderMultiBufferedLayer(emptyBatchList)
-            Choreographer.getInstance().postFrameCallback(this)
-        }
-    }
 
     private val historyHook = StrokeHistoryHook(
         onUndo = { requestUndo() },
@@ -428,10 +387,6 @@ class LowLatencyCanvasView(
     fun glDuplicateLayer(id: Int) = nativeBridge.duplicateLayer(id)
 
     fun editDocument(block: () -> Unit) {
-        runGl(block)
-    }
-
-    fun runGl(block: () -> Unit) {
         val renderer = frontBufferedRenderer ?: return
         renderer.execute {
             block()
@@ -439,21 +394,6 @@ class LowLatencyCanvasView(
             publishHistoryFromGlThread()
         }
         renderer.renderMultiBufferedLayer(emptyBatchList)
-    }
-
-    fun requestRedraw() {
-        requestViewportRedraw(immediate = true)
-    }
-
-    fun setSelectionAnimating(active: Boolean) {
-        if (active == antsActive) {
-            if (active) requestRedraw()
-            return
-        }
-        antsActive = active
-        if (active) {
-            Choreographer.getInstance().postFrameCallback(antTick)
-        }
     }
 
     private fun consumeSample(screenX: Float, screenY: Float): Boolean {
@@ -518,14 +458,9 @@ class LowLatencyCanvasView(
             fingerCandidate = false
             stylusHovering = false
             gestureController.onFingerTouchEvent(event)
-            if (phase5Pointer) {
-                phase5Pointer = false
-                mainHandler.post { onPhase5Cancel?.invoke() }
-            }
             if (isDrawingStroke) {
                 cancelActiveStroke(renderer)
             }
-            mainHandler.removeCallbacks(dwellRunnable)
             return true
         }
 
@@ -533,10 +468,6 @@ class LowLatencyCanvasView(
             MotionEvent.ACTION_DOWN -> {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                     requestUnbufferedDispatch(event)
-                }
-                if (inputMode >= 2) {
-                    beginPhase5(event)
-                    return true
                 }
                 val toolType = event.getToolType(0)
                 if (isStylusTool(toolType)) {
@@ -564,7 +495,6 @@ class LowLatencyCanvasView(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (phase5Pointer) return true
                 val actionIdx = event.actionIndex
                 val newToolType = event.getToolType(actionIdx)
                 if (isStylusTool(newToolType)) {
@@ -593,20 +523,6 @@ class LowLatencyCanvasView(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (phase5Pointer) {
-                    movePhase5(event)
-                    return true
-                }
-                if (isDrawingStroke && shapeLocked) {
-                    val ptrIdx = event.findPointerIndex(activePointerId)
-                    if (ptrIdx < 0) return true
-                    val (cx, cy) = toCanvas(event.getX(ptrIdx), event.getY(ptrIdx))
-                    renderer.execute { nativeBridge.dragQuickShape(cx, cy) }
-                    val slot = acquireSlot(strokeStart = false)
-                    slot.appendPoint(cx, cy, 1f, 0f, 0f, false)
-                    renderer.renderFrontBufferedLayer(slot)
-                    return true
-                }
                 if (isDrawingStroke) {
                     val ptrIdx = event.findPointerIndex(activePointerId)
                     if (ptrIdx < 0) return true
@@ -653,9 +569,6 @@ class LowLatencyCanvasView(
                         predictedEvent.recycle()
                     }
                     renderer.renderFrontBufferedLayer(slot)
-                    if (quickShapeEnabled && !shapeLocked) {
-                        noteQuickSample(event.getX(ptrIdx), event.getY(ptrIdx))
-                    }
                     return true
                 }
 
@@ -689,10 +602,6 @@ class LowLatencyCanvasView(
             }
 
             MotionEvent.ACTION_UP -> {
-                if (phase5Pointer) {
-                    finishPhase5(event)
-                    return true
-                }
                 if (isStylusTool(event.getToolType(0))) {
                     stylusHovering = false
                 }
@@ -731,83 +640,6 @@ class LowLatencyCanvasView(
         return true
     }
 
-    private fun beginPhase5(event: MotionEvent) {
-        phase5Pointer = true
-        fingerCandidate = false
-        gestureController.cancelGesture()
-        val (cx, cy) = toCanvas(event.x, event.y)
-        gestureStartX = cx
-        gestureStartY = cy
-        gestureLastX = cx
-        gestureLastY = cy
-        screenDownX = event.x
-        fillAnchorThreshold = fillThreshold
-        gesturePoints.clear()
-        gesturePoints.add(cx)
-        gesturePoints.add(cy)
-        if (inputMode == 4) onFillDown?.invoke(cx, cy)
-    }
-
-    private fun movePhase5(event: MotionEvent) {
-        val (cx, cy) = toCanvas(event.x, event.y)
-        when (inputMode) {
-            2 -> {
-                gesturePoints.add(cx)
-                gesturePoints.add(cy)
-            }
-            4 -> {
-                val next = (fillAnchorThreshold + (event.x - screenDownX) / 420f).coerceIn(0.01f, 0.95f)
-                fillThreshold = next
-                onFillThreshold?.invoke(next)
-            }
-            5 -> onLiquifyDrag?.invoke(cx, cy, cx - gestureLastX, cy - gestureLastY)
-        }
-        gestureLastX = cx
-        gestureLastY = cy
-    }
-
-    private fun finishPhase5(event: MotionEvent) {
-        val (cx, cy) = toCanvas(event.x, event.y)
-        phase5Pointer = false
-        when (inputMode) {
-            2 -> {
-                gesturePoints.add(cx)
-                gesturePoints.add(cy)
-                onLassoFinished?.invoke(gesturePoints.toFloatArray())
-            }
-            3 -> onRectFinished?.invoke(gestureStartX, gestureStartY, cx, cy)
-            4 -> onFillUp?.invoke()
-        }
-        gesturePoints.clear()
-    }
-
-    private fun noteQuickSample(screenX: Float, screenY: Float) {
-        val (cx, cy) = toCanvas(screenX, screenY)
-        quickPoints.add(cx)
-        quickPoints.add(cy)
-        val moved = hypot(screenX - dwellX, screenY - dwellY)
-        if (moved >= 2.5f) {
-            dwellX = screenX
-            dwellY = screenY
-            mainHandler.removeCallbacks(dwellRunnable)
-            mainHandler.postDelayed(dwellRunnable, 400)
-        }
-    }
-
-    private fun tryLockQuickShape() {
-        if (!isDrawingStroke || !quickShapeEnabled || shapeLocked || quickPoints.size < 4) return
-        val points = quickPoints.toFloatArray()
-        val renderer = frontBufferedRenderer ?: return
-        renderer.execute {
-            if (nativeBridge.lockQuickShape(points)) {
-                mainHandler.post { shapeLocked = true }
-            }
-        }
-        val slot = acquireSlot(strokeStart = false)
-        slot.appendPoint(0f, 0f, 1f, 0f, 0f, false)
-        renderer.renderFrontBufferedLayer(slot)
-    }
-
     private fun beginStylusStroke(
         event: MotionEvent,
         index: Int,
@@ -816,15 +648,6 @@ class LowLatencyCanvasView(
         activePointerId = event.getPointerId(index)
         activeStrokeIsStylus = true
         isDrawingStroke = true
-        shapeLocked = false
-        quickPoints.clear()
-        mainHandler.removeCallbacks(dwellRunnable)
-        if (quickShapeEnabled) {
-            dwellX = event.getX(index)
-            dwellY = event.getY(index)
-            noteQuickSample(dwellX, dwellY)
-            mainHandler.postDelayed(dwellRunnable, 400)
-        }
         fingerCandidate = false
         predictor.record(event)
         val slot = acquireSlot(strokeStart = true)
@@ -937,9 +760,6 @@ class LowLatencyCanvasView(
         )
         renderer.renderFrontBufferedLayer(slot)
         renderer.commit()
-        mainHandler.removeCallbacks(dwellRunnable)
-        shapeLocked = false
-        quickPoints.clear()
 
         isDrawingStroke = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -953,9 +773,6 @@ class LowLatencyCanvasView(
 
     private fun cancelActiveStroke(renderer: GLFrontBufferedRenderer<StrokeBatchSlot>) {
         isDrawingStroke = false
-        shapeLocked = false
-        quickPoints.clear()
-        mainHandler.removeCallbacks(dwellRunnable)
         activePointerId = MotionEvent.INVALID_POINTER_ID
         activeStrokeIsStylus = false
         fingerCandidate = false

@@ -240,23 +240,6 @@ bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
     if (!stampProgram_ || !blitProgram_) {
         return false;
     }
-    std::string antsVert = loadTextAsset(assetManager, "shaders/marching_ants.vert");
-    std::string antsFrag = loadTextAsset(assetManager, "shaders/marching_ants.frag");
-    if (!antsVert.empty() && !antsFrag.empty()) {
-        antsProgram_ = linkGlProgram(antsVert.c_str(), antsFrag.c_str());
-        if (antsProgram_ != 0) {
-            locAntsView_ = glGetUniformLocation(antsProgram_, "uViewProjMatrix");
-            locAntsPhase_ = glGetUniformLocation(antsProgram_, "uPhase");
-            locAntsDashed_ = glGetUniformLocation(antsProgram_, "uDashed");
-            glGenVertexArrays(1, &antsVao_);
-            glGenBuffers(1, &antsVbo_);
-            glBindVertexArray(antsVao_);
-            glBindBuffer(GL_ARRAY_BUFFER, antsVbo_);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 2, nullptr);
-            glBindVertexArray(0);
-        }
-    }
 
     locStampViewProj_ = glGetUniformLocation(stampProgram_, "uViewProjMatrix");
     locStampCanvasSize_ = glGetUniformLocation(stampProgram_, "uCanvasSize");
@@ -484,12 +467,7 @@ void GlesStrokeRenderer::renderCommittedCanvasToTarget(
     uint32_t multiBufferW,
     uint32_t multiBufferH,
     const float multiViewProjMatrix[16],
-    float zoomScale,
-    const float* antSegments,
-    int antSegmentCount,
-    float antPhase,
-    const float* guideSegments,
-    int guideSegmentCount
+    float zoomScale
 ) {
     glBindFramebuffer(GL_FRAMEBUFFER, multiTargetFbo);
     glViewport(0, 0, static_cast<GLsizei>(multiBufferW), static_cast<GLsizei>(multiBufferH));
@@ -519,23 +497,6 @@ void GlesStrokeRenderer::renderCommittedCanvasToTarget(
 
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
-
-    if (antsProgram_ != 0 && antsVao_ != 0) {
-        glUseProgram(antsProgram_);
-        glBindVertexArray(antsVao_);
-        glUniformMatrix4fv(locAntsView_, 1, GL_FALSE, multiViewProjMatrix);
-        glUniform1f(locAntsPhase_, antPhase);
-        auto drawLines = [&](const float* xy, int segments, int dashed) {
-            if (xy == nullptr || segments <= 0) return;
-            glUniform1i(locAntsDashed_, dashed);
-            glBindBuffer(GL_ARRAY_BUFFER, antsVbo_);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(segments * 4 * sizeof(float)), xy, GL_STREAM_DRAW);
-            glDrawArrays(GL_LINES, 0, segments * 2);
-        };
-        drawLines(guideSegments, guideSegmentCount, 0);
-        drawLines(antSegments, antSegmentCount, 1);
-        glBindVertexArray(0);
-    }
 }
 
 int GlesStrokeRenderer::exportCommitFenceFd() {
@@ -616,9 +577,6 @@ void GlesStrokeRenderer::destroyGl() {
         if (blitQuadVbo_) glDeleteBuffers(1, &blitQuadVbo_);
         if (blitVao_) glDeleteVertexArrays(1, &blitVao_);
         if (blitProgram_) glDeleteProgram(blitProgram_);
-        if (antsProgram_) glDeleteProgram(antsProgram_);
-        if (antsVbo_) glDeleteBuffers(1, &antsVbo_);
-        if (antsVao_) glDeleteVertexArrays(1, &antsVao_);
     }
 
     for (int i = 0; i < kShapeCount; ++i) shapeTextures_[i] = 0;
@@ -630,8 +588,5 @@ void GlesStrokeRenderer::destroyGl() {
     blitQuadVbo_ = 0;
     blitVao_ = 0;
     blitProgram_ = 0;
-    antsProgram_ = 0;
-    antsVbo_ = 0;
-    antsVao_ = 0;
     boundEglContext_ = EGL_NO_CONTEXT;
 }
