@@ -186,7 +186,14 @@ class ViewportGestureController(
 
         val dx = midX - prevMidX
         val dy = midY - prevMidY
-        totalFingerMovementPx += hypot(dx, dy)
+        val spanDelta = abs(span - prevSpan)
+        var rawDeltaDeg = Math.toDegrees((angle - prevAngle).toDouble()).toFloat()
+        while (rawDeltaDeg > 180f) rawDeltaDeg -= 360f
+        while (rawDeltaDeg < -180f) rawDeltaDeg += 360f
+        val arcPx = abs(rawDeltaDeg) * (Math.PI.toFloat() / 180f) * prevSpan
+        // Pinch and twist barely move the midpoint. Count them or a quick pinch
+        // is classified as a two-finger tap and undoes instead of fitting.
+        totalFingerMovementPx += hypot(dx, dy) + spanDelta + arcPx
 
         canvasToScreenMatrix.postTranslate(dx, dy)
 
@@ -196,9 +203,7 @@ class ViewportGestureController(
         scaleFactor = targetScale / currentScale
         canvasToScreenMatrix.postScale(scaleFactor, scaleFactor, midX, midY)
 
-        var deltaDeg = Math.toDegrees((angle - prevAngle).toDouble()).toFloat()
-        while (deltaDeg > 180f) deltaDeg -= 360f
-        while (deltaDeg < -180f) deltaDeg += 360f
+        var deltaDeg = rawDeltaDeg
 
         // Once a cardinal angle catches the canvas, ignore tiny twists so the snap feels magnetic.
         if (rotationSnapLatched && abs(deltaDeg) < ROTATION_SNAP_BREAK_DEG) {

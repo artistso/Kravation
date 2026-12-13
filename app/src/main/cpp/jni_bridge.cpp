@@ -49,6 +49,9 @@ struct ArtEngineContext {
 
     SharedStrokeSurface activeStrokeSurface;
     SharedStrokeSurface committedCanvasSurface;
+    // Strokes that fell off the undo cap stay painted here so replay cannot erase them.
+    SharedStrokeSurface historyBaseline;
+    bool baselineHasContent = false;
     GlesStrokeRenderer glesRenderer;
     ViewportCamera camera;
 
@@ -86,6 +89,7 @@ struct ArtEngineContext {
         const bool needsCreate = !hadCurrentContext || resized ||
             activeStrokeSurface.glFbo == 0 ||
             committedCanvasSurface.glTexture == 0 ||
+            historyBaseline.glTexture == 0 ||
             activeStrokeSurface.width != logicalW ||
             activeStrokeSurface.height != logicalH;
 
@@ -94,6 +98,7 @@ struct ArtEngineContext {
             redoStack.clear();
             currentStrokeStamps.clear();
             spline.reset();
+            baselineHasContent = false;
         }
 
         if (needsCreate) {
@@ -104,8 +109,14 @@ struct ArtEngineContext {
             if (!committedCanvasSurface.create(logicalW, logicalH, vulkan)) {
                 return false;
             }
+            if (!historyBaseline.create(logicalW, logicalH, vulkan)) {
+                return false;
+            }
             int clearFd = vkCompositor.clearCanvas(vulkan, committedCanvasSurface, -1);
             glesRenderer.waitOnVulkanFenceFd(clearFd);
+            int baselineFd = vkCompositor.clearCanvas(vulkan, historyBaseline, -1);
+            glesRenderer.waitOnVulkanFenceFd(baselineFd);
+            baselineHasContent = false;
         }
 
         if (camera.canvasWidth != static_cast<float>(logicalW) ||
@@ -152,6 +163,18 @@ struct ArtEngineContext {
             activeStrokeSurface.height
         );
 
+        if (baselineHasContent && historyBaseline.vkImage != VK_NULL_HANDLE) {
+            int baselineFence = glesRenderer.exportCommitFenceFd();
+            int baselineDone = vkCompositor.commitStroke(
+                vulkan,
+                historyBaseline,
+                committedCanvasSurface,
+                1.0f,
+                baselineFence
+            );
+            glesRenderer.waitOnVulkanFenceFd(baselineDone);
+        }
+
         float canvasOrtho[16];
         buildOrthoMatrix(
             canvasOrtho,
@@ -193,6 +216,59 @@ struct ArtEngineContext {
             );
         }
         committedStrokeCount = undoStack.size();
+        return true;
+    }
+
+    // Fold the oldest undo record into the baseline image, then drop its stamp list.
+    // Replay starts from that image, so strokes past the cap stay on the canvas.
+    bool bakeOldestStrokeIntoBaseline() {
+        if (undoStack.empty() || historyBaseline.vkImage == VK_NULL_HANDLE || activeStrokeSurface.glFbo == 0) {
+            return false;
+        }
+        const RecordedStroke& stroke = undoStack.front();
+        if (!stroke.stamps.empty()) {
+            float canvasOrtho[16];
+            buildOrthoMatrix(
+                canvasOrtho,
+                0.0f,
+                static_cast<float>(historyBaseline.width),
+                0.0f,
+                static_cast<float>(historyBaseline.height)
+            );
+            glesRenderer.clearFboTransparent(
+                activeStrokeSurface.glFbo,
+                activeStrokeSurface.width,
+                activeStrokeSurface.height
+            );
+            glesRenderer.renderRealStampsToStrokeSurface(
+                activeStrokeSurface.glFbo,
+                activeStrokeSurface.width,
+                activeStrokeSurface.height,
+                canvasOrtho,
+                stroke.style.color,
+                stroke.style.grainContrast,
+                stroke.style.grainBlend,
+                stroke.style.shapeId,
+                stroke.style.grainId,
+                stroke.stamps
+            );
+            int fence = glesRenderer.exportCommitFenceFd();
+            int done = vkCompositor.commitStroke(
+                vulkan,
+                activeStrokeSurface,
+                historyBaseline,
+                stroke.style.masterOpacity(),
+                fence
+            );
+            glesRenderer.waitOnVulkanFenceFd(done);
+            glesRenderer.clearFboTransparent(
+                activeStrokeSurface.glFbo,
+                activeStrokeSurface.width,
+                activeStrokeSurface.height
+            );
+            baselineHasContent = true;
+        }
+        undoStack.erase(undoStack.begin());
         return true;
     }
 
@@ -648,9 +724,6 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
             recorded.stamps.swap(ctx->currentStrokeStamps);
             recorded.style = style;
             ctx->undoStack.push_back(std::move(recorded));
-            if (ctx->undoStack.size() > kMaxUndoStrokes) {
-                ctx->undoStack.erase(ctx->undoStack.begin());
-            }
             ctx->redoStack.clear();
 
             int eglFenceFd = ctx->glesRenderer.exportCommitFenceFd();
@@ -662,6 +735,16 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
                 eglFenceFd
             );
             ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd);
+            ctx->glesRenderer.clearFboTransparent(
+                ctx->activeStrokeSurface.glFbo,
+                ctx->activeStrokeSurface.width,
+                ctx->activeStrokeSurface.height
+            );
+            while (ctx->undoStack.size() > kMaxUndoStrokes) {
+                if (!ctx->bakeOldestStrokeIntoBaseline()) {
+                    break;
+                }
+            }
             ctx->committedStrokeCount++;
         }
 
@@ -757,6 +840,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeClearCanvasOnGlThr
     ctx->strokeOpen = false;
     ctx->undoStack.clear();
     ctx->redoStack.clear();
+    ctx->baselineHasContent = false;
     if (ctx->activeStrokeSurface.glFbo != 0) {
         ctx->glesRenderer.clearFboTransparent(
             ctx->activeStrokeSurface.glFbo,
@@ -769,6 +853,15 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeClearCanvasOnGlThr
         int vkDoneFd = ctx->vkCompositor.clearCanvas(
             ctx->vulkan,
             ctx->committedCanvasSurface,
+            eglFd
+        );
+        ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd);
+    }
+    if (ctx->historyBaseline.vkImage != VK_NULL_HANDLE) {
+        int eglFd = ctx->glesRenderer.exportCommitFenceFd();
+        int vkDoneFd = ctx->vkCompositor.clearCanvas(
+            ctx->vulkan,
+            ctx->historyBaseline,
             eglFd
         );
         ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd);
@@ -788,6 +881,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeReleaseGlResources
     ctx->vkCompositor.invalidateCachedFramebuffers(ctx->vulkan.device);
     ctx->activeStrokeSurface.destroy(ctx->vulkan.device);
     ctx->committedCanvasSurface.destroy(ctx->vulkan.device);
+    ctx->historyBaseline.destroy(ctx->vulkan.device);
     ctx->glesRenderer.destroyGl();
 }
 
@@ -804,6 +898,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDestroyEngine(
         ctx->vkCompositor.destroy(ctx->vulkan.device);
         ctx->activeStrokeSurface.destroy(ctx->vulkan.device);
         ctx->committedCanvasSurface.destroy(ctx->vulkan.device);
+        ctx->historyBaseline.destroy(ctx->vulkan.device);
         ctx->glesRenderer.destroyGl();
         ctx->vulkan.destroy();
         if (ctx->assetManagerGlobalRef != nullptr) {
