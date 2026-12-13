@@ -403,6 +403,122 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return if (h != 0L) nativeDuplicateLayer(h, id) else 0
     }
 
+    fun setAntPhase(phase: Float) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetAntPhase(h, phase)
+    }
+
+    fun setGuide(mode: Int, assisted: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) nativeSetGuide(h, mode, assisted)
+    }
+
+    fun clearSelection() {
+        val h = nativeHandle
+        if (h != 0L) nativeClearSelection(h)
+    }
+
+    fun invertSelection() {
+        val h = nativeHandle
+        if (h != 0L) nativeInvertSelection(h)
+    }
+
+    fun selectPolygon(points: FloatArray, op: Int) {
+        val h = nativeHandle
+        if (h != 0L && points.size >= 6) nativeSelectPolygon(h, points, op)
+    }
+
+    fun selectRect(x0: Float, y0: Float, x1: Float, y1: Float, op: Int) {
+        val h = nativeHandle
+        if (h != 0L) nativeSelectRect(h, x0, y0, x1, y1, op)
+    }
+
+    fun beginFill(x: Float, y: Float, r: Float, g: Float, b: Float, a: Float, threshold: Float): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeBeginFill(h, x, y, r, g, b, a, threshold)
+    }
+
+    fun previewFill(threshold: Float): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativePreviewFill(h, threshold)
+    }
+
+    fun commitFill(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeCommitFill(h)
+    }
+
+    fun cancelFill() {
+        val h = nativeHandle
+        if (h != 0L) nativeCancelFill(h)
+    }
+
+    fun beginLiquify(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeBeginLiquify(h)
+    }
+
+    fun dragLiquify(mode: Int, x: Float, y: Float, dx: Float, dy: Float, radius: Float, strength: Float): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeDragLiquify(h, mode, x, y, dx, dy, radius, strength)
+    }
+
+    fun applyLiquify(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeApplyLiquify(h)
+    }
+
+    fun resetLiquify() {
+        val h = nativeHandle
+        if (h != 0L) nativeResetLiquify(h)
+    }
+
+    fun cancelLiquify() {
+        val h = nativeHandle
+        if (h != 0L) nativeCancelLiquify(h)
+    }
+
+    fun beginFilter(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeBeginFilter(h)
+    }
+
+    fun previewFilter(
+        kind: Int,
+        hue: Float,
+        saturation: Float,
+        brightness: Float,
+        shadows: Float,
+        mids: Float,
+        highs: Float,
+        blur: Float,
+        halftone: Float,
+        chroma: Float,
+    ): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativePreviewFilter(h, kind, hue, saturation, brightness, shadows, mids, highs, blur, halftone, chroma)
+    }
+
+    fun applyFilter(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeApplyFilter(h)
+    }
+
+    fun cancelFilter() {
+        val h = nativeHandle
+        if (h != 0L) nativeCancelFilter(h)
+    }
+
+    fun lockQuickShape(points: FloatArray): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeLockQuickShape(h, points)
+    }
+
+    fun dragQuickShape(x: Float, y: Float) {
+        val h = nativeHandle
+        if (h != 0L) nativeDragQuickShape(h, x, y)
+    }
+
     fun releaseEngine() {
         val h = nativeHandle
         if (h != 0L) {
@@ -518,4 +634,38 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeSetTitle(handle: Long, title: String): Boolean
     private external fun nativeRenameLayer(handle: Long, layerId: Int, name: String): Boolean
     private external fun nativeDuplicateLayer(handle: Long, layerId: Int): Int
+    private external fun nativeSetAntPhase(handle: Long, phase: Float)
+    private external fun nativeSetGuide(handle: Long, mode: Int, assisted: Boolean)
+    private external fun nativeSelectionSegmentCount(handle: Long): Int
+    private external fun nativeClearSelection(handle: Long)
+    private external fun nativeInvertSelection(handle: Long)
+    private external fun nativeSelectPolygon(handle: Long, points: FloatArray, op: Int)
+    private external fun nativeSelectRect(handle: Long, x0: Float, y0: Float, x1: Float, y1: Float, op: Int)
+    private external fun nativeBeginFill(handle: Long, x: Float, y: Float, r: Float, g: Float, b: Float, a: Float, threshold: Float): Boolean
+    private external fun nativePreviewFill(handle: Long, threshold: Float): Boolean
+    private external fun nativeCommitFill(handle: Long): Boolean
+    private external fun nativeCancelFill(handle: Long)
+    private external fun nativeBeginLiquify(handle: Long): Boolean
+    private external fun nativeDragLiquify(handle: Long, mode: Int, x: Float, y: Float, dx: Float, dy: Float, radius: Float, strength: Float): Boolean
+    private external fun nativeApplyLiquify(handle: Long): Boolean
+    private external fun nativeResetLiquify(handle: Long)
+    private external fun nativeCancelLiquify(handle: Long)
+    private external fun nativeBeginFilter(handle: Long): Boolean
+    private external fun nativePreviewFilter(
+        handle: Long,
+        kind: Int,
+        hue: Float,
+        saturation: Float,
+        brightness: Float,
+        shadows: Float,
+        mids: Float,
+        highs: Float,
+        blur: Float,
+        halftone: Float,
+        chroma: Float,
+    ): Boolean
+    private external fun nativeApplyFilter(handle: Long): Boolean
+    private external fun nativeCancelFilter(handle: Long)
+    private external fun nativeLockQuickShape(handle: Long, points: FloatArray): Boolean
+    private external fun nativeDragQuickShape(handle: Long, x: Float, y: Float)
 }

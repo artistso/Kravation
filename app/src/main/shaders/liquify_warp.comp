@@ -1,0 +1,120 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uN0;
+layout(set = 0, binding = 1) uniform sampler2D uN1;
+layout(set = 0, binding = 2) uniform sampler2D uN2;
+layout(set = 0, binding = 3) uniform sampler2D uN3;
+layout(set = 0, binding = 4) uniform sampler2D uN4;
+layout(set = 0, binding = 5) uniform sampler2D uN5;
+layout(set = 0, binding = 6) uniform sampler2D uN6;
+layout(set = 0, binding = 7) uniform sampler2D uN7;
+layout(set = 0, binding = 8) uniform sampler2D uN8;
+layout(set = 0, binding = 9) uniform sampler2D uSelection;
+layout(set = 0, binding = 10, rgba16f) uniform image2D uDst;
+layout(set = 0, binding = 11) readonly buffer MeshBuffer {
+    vec4 verts[];
+} uMesh;
+
+layout(push_constant) uniform LiquifyPush {
+    ivec2 tileOrigin;
+    ivec2 canvasSize;
+    uint gridW;
+    uint gridH;
+    float originX;
+    float originY;
+    float cell;
+    uint useSelection;
+} uPush;
+
+vec4 fetchSlot(int slot, ivec2 p) {
+    if (slot == 0) return texelFetch(uN0, p, 0);
+    if (slot == 1) return texelFetch(uN1, p, 0);
+    if (slot == 2) return texelFetch(uN2, p, 0);
+    if (slot == 3) return texelFetch(uN3, p, 0);
+    if (slot == 4) return texelFetch(uN4, p, 0);
+    if (slot == 5) return texelFetch(uN5, p, 0);
+    if (slot == 6) return texelFetch(uN6, p, 0);
+    if (slot == 7) return texelFetch(uN7, p, 0);
+    return texelFetch(uN8, p, 0);
+}
+
+vec4 fetchWorld(ivec2 canvasPx) {
+    ivec2 rel = canvasPx - uPush.tileOrigin;
+    int tx = 0;
+    int ty = 0;
+    int x = rel.x;
+    int y = rel.y;
+    if (x < 0) { tx = -1; x += 256; }
+    else if (x >= 256) { tx = 1; x -= 256; }
+    if (y < 0) { ty = -1; y += 256; }
+    else if (y >= 256) { ty = 1; y -= 256; }
+    if (x < 0 || y < 0 || x > 255 || y > 255) return vec4(0.0);
+    return fetchSlot((ty + 1) * 3 + (tx + 1), ivec2(x, y));
+}
+
+float catmull(float p0, float p1, float p2, float p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                  (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+vec4 sampleCatmull(vec2 src) {
+    ivec2 i = ivec2(floor(src));
+    float tx = src.x - float(i.x);
+    float ty = src.y - float(i.y);
+    vec4 rows[4];
+    for (int j = -1; j <= 2; ++j) {
+        vec4 s0 = fetchWorld(i + ivec2(-1, j));
+        vec4 s1 = fetchWorld(i + ivec2(0, j));
+        vec4 s2 = fetchWorld(i + ivec2(1, j));
+        vec4 s3 = fetchWorld(i + ivec2(2, j));
+        rows[j + 1] = vec4(
+            catmull(s0.r, s1.r, s2.r, s3.r, tx),
+            catmull(s0.g, s1.g, s2.g, s3.g, tx),
+            catmull(s0.b, s1.b, s2.b, s3.b, tx),
+            catmull(s0.a, s1.a, s2.a, s3.a, tx)
+        );
+    }
+    return vec4(
+        catmull(rows[0].r, rows[1].r, rows[2].r, rows[3].r, ty),
+        catmull(rows[0].g, rows[1].g, rows[2].g, rows[3].g, ty),
+        catmull(rows[0].b, rows[1].b, rows[2].b, rows[3].b, ty),
+        catmull(rows[0].a, rows[1].a, rows[2].a, rows[3].a, ty)
+    );
+}
+
+vec2 sourceAt(vec2 world) {
+    if (uPush.gridW < 2u || uPush.gridH < 2u || uPush.cell <= 0.0) return world;
+    float gx = (world.x - uPush.originX) / uPush.cell;
+    float gy = (world.y - uPush.originY) / uPush.cell;
+    int ix = clamp(int(floor(gx)), 0, int(uPush.gridW) - 2);
+    int iy = clamp(int(floor(gy)), 0, int(uPush.gridH) - 2);
+    float fx = clamp(gx - float(ix), 0.0, 1.0);
+    float fy = clamp(gy - float(iy), 0.0, 1.0);
+    vec4 v00 = uMesh.verts[iy * int(uPush.gridW) + ix];
+    vec4 v10 = uMesh.verts[iy * int(uPush.gridW) + ix + 1];
+    vec4 v01 = uMesh.verts[(iy + 1) * int(uPush.gridW) + ix];
+    vec4 v11 = uMesh.verts[(iy + 1) * int(uPush.gridW) + ix + 1];
+    vec2 d00 = v00.xy - v00.zw;
+    vec2 d10 = v10.xy - v10.zw;
+    vec2 d01 = v01.xy - v01.zw;
+    vec2 d11 = v11.xy - v11.zw;
+    vec2 disp = mix(mix(d00, d10, fx), mix(d01, d11, fx), fy);
+    return world - disp;
+}
+
+void main() {
+    ivec2 localPx = ivec2(gl_GlobalInvocationID.xy);
+    if (localPx.x >= 256 || localPx.y >= 256) return;
+    ivec2 canvasPx = uPush.tileOrigin + localPx;
+    if (canvasPx.x < 0 || canvasPx.y < 0 || canvasPx.x >= uPush.canvasSize.x || canvasPx.y >= uPush.canvasSize.y) {
+        return;
+    }
+    vec4 original = fetchWorld(canvasPx);
+    vec2 src = sourceAt(vec2(canvasPx) + vec2(0.5));
+    vec4 warped = clamp(sampleCatmull(src), vec4(0.0), vec4(8.0, 8.0, 8.0, 1.0));
+    float sel = uPush.useSelection != 0u ? texelFetch(uSelection, localPx, 0).r : 1.0;
+    imageStore(uDst, localPx, mix(original, warped, sel));
+}

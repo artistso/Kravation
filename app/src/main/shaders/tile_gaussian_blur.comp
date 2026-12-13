@@ -1,0 +1,103 @@
+#version 450
+// Separable blur. One workgroup is one row (horizontal) or one column (vertical).
+// The shared apron covers MAX_RADIUS texels on each side so a 3x3 tile neighborhood
+// can contribute without a seam at the 256 boundary.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const int MAX_RADIUS = 32;
+
+layout(set = 0, binding = 0) uniform sampler2D uN0;
+layout(set = 0, binding = 1) uniform sampler2D uN1;
+layout(set = 0, binding = 2) uniform sampler2D uN2;
+layout(set = 0, binding = 3) uniform sampler2D uN3;
+layout(set = 0, binding = 4) uniform sampler2D uN4;
+layout(set = 0, binding = 5) uniform sampler2D uN5;
+layout(set = 0, binding = 6) uniform sampler2D uN6;
+layout(set = 0, binding = 7) uniform sampler2D uN7;
+layout(set = 0, binding = 8) uniform sampler2D uN8;
+layout(set = 0, binding = 9) uniform sampler2D uSelection;
+layout(set = 0, binding = 10) uniform sampler2D uOriginal;
+layout(set = 0, binding = 11, rgba16f) uniform image2D uDst;
+
+layout(push_constant) uniform BlurPush {
+    ivec2 tileOrigin;
+    int radius;
+    int pass;
+    float sigma;
+    uint useSelection;
+    int canvasW;
+    int canvasH;
+} uPush;
+
+shared vec4 sLineCache[256 + 2 * MAX_RADIUS];
+
+vec4 fetchSlot(int slot, ivec2 p) {
+    if (slot == 0) return texelFetch(uN0, p, 0);
+    if (slot == 1) return texelFetch(uN1, p, 0);
+    if (slot == 2) return texelFetch(uN2, p, 0);
+    if (slot == 3) return texelFetch(uN3, p, 0);
+    if (slot == 4) return texelFetch(uN4, p, 0);
+    if (slot == 5) return texelFetch(uN5, p, 0);
+    if (slot == 6) return texelFetch(uN6, p, 0);
+    if (slot == 7) return texelFetch(uN7, p, 0);
+    return texelFetch(uN8, p, 0);
+}
+
+vec4 fetchRel(int x, int y) {
+    int tx = 0;
+    int ty = 0;
+    if (x < 0) { tx = -1; x += 256; }
+    else if (x >= 256) { tx = 1; x -= 256; }
+    if (y < 0) { ty = -1; y += 256; }
+    else if (y >= 256) { ty = 1; y -= 256; }
+    x = clamp(x, 0, 255);
+    y = clamp(y, 0, 255);
+    return fetchSlot((ty + 1) * 3 + (tx + 1), ivec2(x, y));
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationID.x);
+    int line = int(gl_WorkGroupID.y);
+    if (line >= 256) return;
+    int radius = clamp(uPush.radius, 0, MAX_RADIUS);
+    int x = uPush.pass == 0 ? lane : line;
+    int y = uPush.pass == 0 ? line : lane;
+
+    sLineCache[MAX_RADIUS + lane] = uPush.pass == 0 ? fetchRel(lane, line) : fetchRel(line, lane);
+    if (lane < MAX_RADIUS) {
+        if (uPush.pass == 0) {
+            sLineCache[lane] = fetchRel(lane - MAX_RADIUS, line);
+            sLineCache[MAX_RADIUS + 256 + lane] = fetchRel(256 + lane, line);
+        } else {
+            sLineCache[lane] = fetchRel(line, lane - MAX_RADIUS);
+            sLineCache[MAX_RADIUS + 256 + lane] = fetchRel(line, 256 + lane);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 canvasPx = uPush.tileOrigin + ivec2(x, y);
+    if (canvasPx.x < 0 || canvasPx.y < 0 || canvasPx.x >= uPush.canvasW || canvasPx.y >= uPush.canvasH) {
+        return;
+    }
+
+    float sigma = max(uPush.sigma, 0.35);
+    vec4 acc = vec4(0.0);
+    float weightSum = 0.0;
+    for (int k = -radius; k <= radius; ++k) {
+        float w = exp(-float(k * k) / (2.0 * sigma * sigma));
+        acc += sLineCache[MAX_RADIUS + lane + k] * w;
+        weightSum += w;
+    }
+    vec4 blurred = acc / max(weightSum, 1e-4);
+    vec4 original = texelFetch(uOriginal, ivec2(x, y), 0);
+    float sel = 1.0;
+    if (uPush.useSelection != 0u) {
+        sel = texelFetch(uSelection, ivec2(x, y), 0).r;
+    }
+    if (uPush.pass == 0) {
+        imageStore(uDst, ivec2(x, y), blurred);
+    } else {
+        imageStore(uDst, ivec2(x, y), mix(original, blurred, sel));
+    }
+}
