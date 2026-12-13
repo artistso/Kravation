@@ -1,0 +1,45 @@
+package com.artistso.kravation.studio
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/** Coordinates are in pixels relative to the full studio; bounds already include system insets. */
+internal data class HiveBounds(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    val width get() = (right - left).coerceAtLeast(0f)
+    val height get() = (bottom - top).coerceAtLeast(0f)
+}
+
+internal data class HivePanelPlacement(val x: Float, val y: Float, val width: Float, val maxHeight: Float)
+
+internal fun clampHiveCenter(value: Float, low: Float, high: Float, radius: Float): Float {
+    val effectiveRadius = radius.coerceAtMost((high - low).coerceAtLeast(0f) / 2f)
+    return value.coerceIn(low + effectiveRadius, high - effectiveRadius)
+}
+
+/** Prefer a full-height panel beside the collapsed Hive. Stack on narrow screens. */
+internal fun placeHivePanel(bounds: HiveBounds, cx: Float, cy: Float, hiveHalfWidth: Float,
+                            hiveHalfHeight: Float, desiredWidth: Float, minSideWidth: Float,
+                            gap: Float): HivePanelPlacement {
+    val leftSpace = (cx - hiveHalfWidth - gap - bounds.left).coerceAtLeast(0f)
+    val rightSpace = (bounds.right - cx - hiveHalfWidth - gap).coerceAtLeast(0f)
+    if (max(leftSpace, rightSpace) >= minSideWidth) {
+        val useRight = rightSpace >= leftSpace
+        val width = min(desiredWidth, if (useRight) rightSpace else leftSpace)
+        val x = if (useRight) cx + hiveHalfWidth + gap else cx - hiveHalfWidth - gap - width
+        return HivePanelPlacement(x, bounds.top, width, bounds.height)
+    }
+    val above = (cy - hiveHalfHeight - gap - bounds.top).coerceAtLeast(0f)
+    val below = (bounds.bottom - cy - hiveHalfHeight - gap).coerceAtLeast(0f)
+    val width = min(desiredWidth, bounds.width)
+    val x = (cx - width / 2f).coerceIn(bounds.left, (bounds.right - width).coerceAtLeast(bounds.left))
+    val space = max(above, below)
+    // Extremely small windows cannot fit both; keep the panel usable with its own close action.
+    if (space < minSideWidth * 0.5f) return HivePanelPlacement(x, bounds.top, width, bounds.height)
+    return HivePanelPlacement(x, if (below >= above) cy + hiveHalfHeight + gap else bounds.top, width, space)
+}
+
+/** Flat-topped hexagon hit region, including its sloped corners. */
+internal fun inHiveCell(dx: Float, dy: Float, width: Float, height: Float): Boolean =
+    width > 0f && height > 0f && abs(dy) <= height / 2f &&
+        abs(dx) <= width / 2f - abs(dy) * width / (2f * height)

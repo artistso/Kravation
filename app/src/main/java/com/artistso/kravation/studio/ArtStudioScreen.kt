@@ -3,6 +3,7 @@ package com.artistso.kravation.studio
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -15,6 +16,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeGestures
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -51,6 +56,7 @@ import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -82,6 +88,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
@@ -190,6 +197,15 @@ fun ArtStudioScreen(
         ui = ui.copy(effectActive = false, popover = null, filter = FilterDraft())
     }
 
+    BackHandler(enabled = ui.debugOpen || ui.popover != null || hiveExpanded) {
+        when {
+            ui.debugOpen -> ui = ui.copy(debugOpen = false)
+            ui.effectActive -> closeEffectSession(commit = false)
+            ui.popover != null -> ui = ui.copy(popover = null)
+            else -> hiveExpanded = false
+        }
+    }
+
     val exportDoc = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
@@ -267,20 +283,27 @@ fun ArtStudioScreen(
         val screenH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val cellW = with(density) { 66.dp.toPx() }
         val cellH = with(density) { 58.dp.toPx() }
+        val insets = WindowInsets.safeDrawing.union(WindowInsets.safeGestures)
+        val layoutDirection = LocalLayoutDirection.current
+        val margin = with(density) { 8.dp.toPx() }
+        val left = (insets.getLeft(density, layoutDirection).toFloat() + margin).coerceAtMost(screenW / 2f)
+        val top = (insets.getTop(density).toFloat() + margin).coerceAtMost(screenH / 2f)
+        val right = (screenW - insets.getRight(density, layoutDirection) - margin).coerceAtLeast(screenW / 2f)
+        val bottom = (screenH - insets.getBottom(density) - margin).coerceAtLeast(screenH / 2f)
+        val safeBounds = HiveBounds(left, top, right, bottom)
         val radiusX = if (hiveExpanded) cellW * 1.25f else cellW / 2f
         val radiusY = if (hiveExpanded) cellH * 1.5f else cellH / 2f
-        val centerX = (hiveX * screenW).coerceIn(radiusX.coerceAtMost(screenW / 2f), (screenW - radiusX).coerceAtLeast(screenW / 2f))
-        val centerY = (hiveY * screenH).coerceIn(radiusY.coerceAtMost(screenH / 2f), (screenH - radiusY).coerceAtLeast(screenH / 2f))
+        val centerX = clampHiveCenter(hiveX * screenW, left, right, radiusX)
+        val centerY = clampHiveCenter(hiveY * screenH, top, bottom, radiusY)
         fun panelModifier(desiredWidth: Dp): Modifier {
-            val widthDp = minOf(desiredWidth, (maxWidth - 16.dp).coerceAtLeast(100.dp))
-            val widthPx = with(density) { widthDp.toPx() }
-            val gap = with(density) { 42.dp.toPx() }
-            val margin = with(density) { 8.dp.toPx() }
-            val sideX = if (centerX < screenW / 2f) centerX + gap else centerX - gap - widthPx
-            val x = sideX.coerceIn(margin, (screenW - widthPx - margin).coerceAtLeast(margin))
-            val y = (centerY - with(density) { 140.dp.toPx() }).coerceIn(margin, (screenH - with(density) { 120.dp.toPx() }).coerceAtLeast(margin))
-            return Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }
-                .width(widthDp).heightIn(max = with(density) { (screenH - y - margin).coerceAtLeast(0f).toDp() })
+            val placement = placeHivePanel(
+                safeBounds, centerX, centerY, cellW / 2f, cellH / 2f,
+                with(density) { desiredWidth.toPx() }, with(density) { 220.dp.toPx() },
+                with(density) { 8.dp.toPx() },
+            )
+            return Modifier.offset { IntOffset(placement.x.roundToInt(), placement.y.roundToInt()) }
+                .width(with(density) { placement.width.toDp() })
+                .heightIn(max = with(density) { placement.maxHeight.toDp() })
         }
         AndroidView(
             factory = { ctx ->
@@ -346,8 +369,10 @@ fun ArtStudioScreen(
                 hiveExpanded = !hiveExpanded
             },
             onMove = { dx, dy ->
-                hiveX = ((centerX + dx) / screenW).coerceIn(0f, 1f)
-                hiveY = ((centerY + dy) / screenH).coerceIn(0f, 1f)
+                hiveX = (clampHiveCenter(clampHiveCenter(hiveX * screenW, left, right, radiusX) + dx,
+                    left, right, radiusX) / screenW).coerceIn(0f, 1f)
+                hiveY = (clampHiveCenter(clampHiveCenter(hiveY * screenH, top, bottom, radiusY) + dy,
+                    top, bottom, radiusY) / screenH).coerceIn(0f, 1f)
             },
             onMoveEnd = { hivePrefs.edit().putFloat("x", hiveX).putFloat("y", hiveY).apply() },
             onChoose = { choice ->
@@ -368,7 +393,7 @@ fun ArtStudioScreen(
         )
 
         if (ui.popover == StudioPopover.Actions) {
-            Popover(panelModifier(240.dp)) {
+            Popover(panelModifier(240.dp), onClose = { ui = ui.copy(popover = null) }) {
                 PanelTitle("ACTIONS")
                 if (notice != null) Text(notice ?: "", color = Accent, fontSize = 11.sp)
                 ActionRow("Gallery") { leave() }
@@ -399,7 +424,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Guides) {
-            Popover(panelModifier(260.dp)) {
+            Popover(panelModifier(260.dp), onClose = { ui = ui.copy(popover = null) }) {
                 PanelTitle("DRAWING GUIDES")
                 GuidesPanel(
                     quickShapeEnabled = ui.quickShapeEnabled,
@@ -416,7 +441,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Adjustments) {
-            Popover(panelModifier(296.dp)) {
+            Popover(panelModifier(296.dp), onClose = { closeEffectSession(commit = false) }) {
                 PanelTitle("ADJUSTMENTS")
                 AdjustmentsPanel(
                     draft = ui.filter,
@@ -436,7 +461,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Brush) {
-            Popover(panelModifier(280.dp)) {
+            Popover(panelModifier(280.dp), onClose = { ui = ui.copy(popover = null) }) {
                 PanelTitle("BRUSH STUDIO")
                 Text("Size  ${ui.sizePx.roundToInt()} px", color = Muted, fontSize = 11.sp)
                 Slider(value = CanvasUiState.sizeToSlider(ui.sizePx),
@@ -502,7 +527,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Layers) {
-            Popover(panelModifier(300.dp)) {
+            Popover(panelModifier(300.dp), onClose = { ui = ui.copy(popover = null) }) {
                 PanelTitle("LAYERS")
                 LayersEditor(
                     layers = layers,
@@ -516,7 +541,7 @@ fun ArtStudioScreen(
             }
         }
         if (ui.popover == StudioPopover.Color) {
-            Popover(panelModifier(280.dp)) {
+            Popover(panelModifier(280.dp), onClose = { ui = ui.copy(popover = null) }) {
                 PanelTitle("COLOR")
                 ColorEditor(color = ui.color, recent = ui.recentColors) { ui = ui.withColor(it) }
             }
@@ -537,7 +562,7 @@ private fun PanelTitle(title: String) {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun Popover(modifier: Modifier, content: @Composable () -> Unit) {
+private fun Popover(modifier: Modifier, onClose: () -> Unit, content: @Composable () -> Unit) {
     Box(
         modifier = modifier
             .clip(HivePanelShape)
@@ -548,7 +573,12 @@ private fun Popover(modifier: Modifier, content: @Composable () -> Unit) {
         Column(
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) { content() }
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onClose) { Text("Close", color = Accent) }
+            }
+            content()
+        }
     }
 }
 
