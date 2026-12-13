@@ -319,6 +319,7 @@ private:
     bool liquifyReady_ = false;
     GpuImage selectionTile_;
     GpuImage selectionOne_;
+    GpuImage selectionNone_;
     GpuImage transparentOne_;
     GpuImage holdTile_;
     VkBuffer maskStagingBuffer_ = VK_NULL_HANDLE;

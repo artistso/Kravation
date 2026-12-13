@@ -82,12 +82,18 @@ public:
 private:
     struct Snap {
         bool open = false;
+        uint32_t layerId = 0;
         std::vector<TileCoord> coords;
         std::vector<uint8_t> bytes;
         std::vector<TileCoord> created;
         int seedX = 0;
         int seedY = 0;
         Premul color{};
+        bool hasDirty = false;
+        float dirtyMinX = 0.f;
+        float dirtyMinY = 0.f;
+        float dirtyMaxX = 0.f;
+        float dirtyMaxY = 0.f;
     };
 
     bool capture(LayerDocument& document, VulkanContext& vk, Snap& snap);

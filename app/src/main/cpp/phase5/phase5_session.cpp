@@ -49,16 +49,17 @@ const uint8_t* Phase5Session::snapTile(const Snap& snap, TileCoord coord) const 
 }
 
 bool Phase5Session::capture(LayerDocument& document, VulkanContext& vk, Snap& snap) {
-    snap = {};
     const uint32_t layer = document.selectedId();
+    snap = {};
+    snap.layerId = layer;
     if (layer == 0 || !document.readExistingTiles(vk, layer, snap.coords, snap.bytes)) return false;
     snap.open = true;
     return true;
 }
 
 bool Phase5Session::restore(LayerDocument& document, VulkanContext& vk, Snap& snap) {
-    if (!snap.open) return false;
-    const uint32_t layer = document.selectedId();
+    if (!snap.open || snap.layerId == 0) return false;
+    const uint32_t layer = snap.layerId;
     if (!snap.created.empty()) {
         document.discardTiles(vk, layer, snap.created);
         snap.created.clear();
@@ -70,8 +71,8 @@ bool Phase5Session::restore(LayerDocument& document, VulkanContext& vk, Snap& sn
 }
 
 bool Phase5Session::commitSnap(LayerDocument& document, VulkanContext& vk, Snap& snap) {
-    if (!snap.open) return false;
-    const uint32_t layer = document.selectedId();
+    if (!snap.open || snap.layerId == 0) return false;
+    const uint32_t layer = snap.layerId;
     std::vector<TileCoord> nowCoords;
     std::vector<uint8_t> nowBytes;
     if (!document.readExistingTiles(vk, layer, nowCoords, nowBytes)) return false;
@@ -94,6 +95,13 @@ bool Phase5Session::commitSnap(LayerDocument& document, VulkanContext& vk, Snap&
             }
         }
     }
+    std::vector<TileCoord> blank;
+    for (size_t i = 0; i < unionCoords.size(); ++i) {
+        if (existed[i] == 0 && !rgba16fTileHasPaint(after.data() + i * TILE_BYTE_SIZE, TILE_BYTE_SIZE)) {
+            blank.push_back(unionCoords[i]);
+        }
+    }
+    if (!blank.empty()) document.discardTiles(vk, layer, blank);
     snap.open = false;
     snap.created.clear();
     if (unionCoords.empty()) return true;
@@ -133,9 +141,7 @@ bool Phase5Session::previewFill(LayerDocument& document, VulkanContext& vk, floa
     for (TileCoord coord : filled.coords) {
         if (!containsCoord(fill_.coords, coord)) fill_.created.push_back(coord);
     }
-    const uint32_t layer = document.selectedId();
-    if (layer == 0) return false;
-    return document.uploadTiles(vk, layer, filled.coords, filled.bytes.data());
+    return document.uploadTiles(vk, fill_.layerId, filled.coords, filled.bytes.data());
 }
 
 bool Phase5Session::commitFill(LayerDocument& document, VulkanContext& vk) {
@@ -168,18 +174,49 @@ bool Phase5Session::dragLiquify(
 ) {
     if (!liquify_.open || mesh_.empty()) return false;
     mesh_.apply(mode, x, y, radius, strength, dx, dy);
+    const float pad = std::max(radius, 1.f) + mesh_.cell;
+    if (!liquify_.hasDirty) {
+        liquify_.dirtyMinX = x - pad;
+        liquify_.dirtyMinY = y - pad;
+        liquify_.dirtyMaxX = x + pad;
+        liquify_.dirtyMaxY = y + pad;
+        liquify_.hasDirty = true;
+    } else {
+        liquify_.dirtyMinX = std::min(liquify_.dirtyMinX, x - pad);
+        liquify_.dirtyMinY = std::min(liquify_.dirtyMinY, y - pad);
+        liquify_.dirtyMaxX = std::max(liquify_.dirtyMaxX, x + pad);
+        liquify_.dirtyMaxY = std::max(liquify_.dirtyMaxY, y + pad);
+    }
     if (!restore(document, vk, liquify_)) return false;
-    const float pad = std::max(radius, 1.f);
+    const int canvasW = static_cast<int>(document.canvasWidth());
+    const int canvasH = static_cast<int>(document.canvasHeight());
+    const int minTx = std::max(0, static_cast<int>(std::floor(liquify_.dirtyMinX / static_cast<float>(TILE_SIZE))));
+    const int minTy = std::max(0, static_cast<int>(std::floor(liquify_.dirtyMinY / static_cast<float>(TILE_SIZE))));
+    const int maxTx = std::min(
+        std::max(0, (canvasW - 1) / static_cast<int>(TILE_SIZE)),
+        static_cast<int>(std::floor(liquify_.dirtyMaxX / static_cast<float>(TILE_SIZE)))
+    );
+    const int maxTy = std::min(
+        std::max(0, (canvasH - 1) / static_cast<int>(TILE_SIZE)),
+        static_cast<int>(std::floor(liquify_.dirtyMaxY / static_cast<float>(TILE_SIZE)))
+    );
     std::vector<TileCoord> hit;
-    for (TileCoord coord : liquify_.coords) {
-        const float x0 = static_cast<float>(coord.tx * static_cast<int>(TILE_SIZE));
-        const float y0 = static_cast<float>(coord.ty * static_cast<int>(TILE_SIZE));
-        const float x1 = x0 + static_cast<float>(TILE_SIZE);
-        const float y1 = y0 + static_cast<float>(TILE_SIZE);
-        if (x1 < x - pad || x0 > x + pad || y1 < y - pad || y0 > y + pad) continue;
-        hit.push_back(coord);
+    std::vector<TileCoord> fresh;
+    if (canvasW > 0 && canvasH > 0 && maxTx >= minTx && maxTy >= minTy) {
+        for (int ty = minTy; ty <= maxTy; ++ty) {
+            for (int tx = minTx; tx <= maxTx; ++tx) {
+                TileCoord coord{tx, ty};
+                hit.push_back(coord);
+                if (!containsCoord(liquify_.coords, coord)) fresh.push_back(coord);
+            }
+        }
     }
     if (hit.empty()) return true;
+    if (!fresh.empty()) {
+        std::vector<uint8_t> zeros(fresh.size() * TILE_BYTE_SIZE, 0);
+        if (!document.uploadTiles(vk, liquify_.layerId, fresh, zeros.data())) return false;
+        liquify_.created.insert(liquify_.created.end(), fresh.begin(), fresh.end());
+    }
     bindSelection(document);
     if (document.liquifyReady()) {
         std::vector<float> packed;
@@ -197,7 +234,7 @@ bool Phase5Session::dragLiquify(
         dispatch.originY = mesh_.originY;
         dispatch.cell = mesh_.cell;
         dispatch.verts = packed.data();
-        return document.dispatchLiquify(vk, document.selectedId(), dispatch, hit);
+        return document.dispatchLiquify(vk, liquify_.layerId, dispatch, hit);
     }
     FloodTiles source;
     for (size_t i = 0; i < liquify_.coords.size(); ++i) {
@@ -217,7 +254,7 @@ bool Phase5Session::dragLiquify(
         packed.insert(packed.end(), it->second.begin(), it->second.end());
     }
     if (coords.empty()) return true;
-    return document.uploadTiles(vk, document.selectedId(), coords, packed.data());
+    return document.uploadTiles(vk, liquify_.layerId, coords, packed.data());
 }
 
 bool Phase5Session::applyLiquify(LayerDocument& document, VulkanContext& vk) {
@@ -228,6 +265,7 @@ bool Phase5Session::applyLiquify(LayerDocument& document, VulkanContext& vk) {
 
 void Phase5Session::resetLiquify(LayerDocument& document, VulkanContext& vk) {
     mesh_.resetDeform();
+    liquify_.hasDirty = false;
     restore(document, vk, liquify_);
 }
 
@@ -245,7 +283,7 @@ bool Phase5Session::previewFilter(LayerDocument& document, VulkanContext& vk, co
     if (!filter_.open) return false;
     if (!restore(document, vk, filter_)) return false;
     bindSelection(document);
-    const uint32_t layer = document.selectedId();
+    const uint32_t layer = filter_.layerId;
     if (request.kind == 1u) {
         std::vector<TileCoord> dest = filter_.coords;
         std::vector<uint8_t> originals = filter_.bytes;
