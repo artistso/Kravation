@@ -43,3 +43,8 @@ internal fun placeHivePanel(bounds: HiveBounds, cx: Float, cy: Float, hiveHalfWi
 internal fun inHiveCell(dx: Float, dy: Float, width: Float, height: Float): Boolean =
     width > 0f && height > 0f && abs(dy) <= height / 2f &&
         abs(dx) <= width / 2f - abs(dy) * width / (2f * height)
+
+/** Reconnect at the hub or the original cell slot. */
+internal fun shouldReconnect(x: Float, y: Float, hubX: Float, hubY: Float,
+                             slotX: Float, slotY: Float, radius: Float): Boolean =
+    kotlin.math.hypot(x - hubX, y - hubY) <= radius || kotlin.math.hypot(x - slotX, y - slotY) <= radius

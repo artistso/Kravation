@@ -22,6 +22,12 @@ class HiveLayoutTest {
         assertEquals(200f, clampHiveCenter(0f, 10f, 390f, 500f), 0.001f)
     }
 
+    @Test fun reconnectsNearHubOrOriginalSlotButNotElsewhere() {
+        assertTrue(shouldReconnect(102f, 98f, 100f, 100f, 150f, 130f, 15f))
+        assertTrue(shouldReconnect(151f, 131f, 100f, 100f, 150f, 130f, 15f))
+        assertFalse(shouldReconnect(300f, 400f, 100f, 100f, 150f, 130f, 15f))
+    }
+
     @Test fun phonePanelsStackWithoutCoveringHive() {
         val p = placeHivePanel(bounds, 200f, 400f, 33f, 29f, 280f, 220f, 8f)
         assertTrue(p.y >= 437f || p.y + p.maxHeight <= 363f)

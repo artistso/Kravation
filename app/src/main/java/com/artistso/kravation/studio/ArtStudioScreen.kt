@@ -60,6 +60,13 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Slider
@@ -73,6 +80,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -165,6 +173,19 @@ fun ArtStudioScreen(
     var hiveX by remember { mutableFloatStateOf(hivePrefs.getFloat("x", 0.13f).coerceIn(0f, 1f)) }
     var hiveY by remember { mutableFloatStateOf(hivePrefs.getFloat("y", 0.57f).coerceIn(0f, 1f)) }
     var hiveExpanded by remember { mutableStateOf(false) }
+    var quickChoice by remember { mutableStateOf<HiveChoice?>(null) }
+    var panelAnchor by remember { mutableStateOf<Offset?>(null) }
+    val detachedCells = remember(hivePrefs) {
+        mutableStateMapOf<HiveChoice, Offset>().apply {
+            HiveChoice.entries.forEach { choice ->
+                if (hivePrefs.getBoolean("detached_${choice.name}", false)) {
+                    val x = hivePrefs.getFloat("${choice.name}_x", 0.5f)
+                    val y = hivePrefs.getFloat("${choice.name}_y", 0.5f)
+                    if (x.isFinite() && y.isFinite()) put(choice, Offset(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f)))
+                }
+            }
+        }
+    }
     val guideMatrix = remember { FloatArray(9) { if (it == 0 || it == 4 || it == 8) 1f else 0f } }
 
     fun pushFilterPreview(draft: FilterDraft) {
@@ -210,11 +231,12 @@ fun ArtStudioScreen(
         ui = ui.copy(effectActive = false, popover = null, filter = FilterDraft())
     }
 
-    BackHandler(enabled = ui.debugOpen || ui.popover != null || hiveExpanded) {
+    BackHandler(enabled = ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded) {
         when {
             ui.debugOpen -> ui = ui.copy(debugOpen = false)
             ui.effectActive -> closeEffectSession(commit = false)
             ui.popover != null -> ui = ui.copy(popover = null)
+            quickChoice != null -> quickChoice = null
             else -> hiveExpanded = false
         }
     }
@@ -310,7 +332,8 @@ fun ArtStudioScreen(
         val centerY = clampHiveCenter(hiveY * screenH, top, bottom, radiusY)
         fun panelModifier(desiredWidth: Dp): Modifier {
             val placement = placeHivePanel(
-                safeBounds, centerX, centerY, cellW / 2f, cellH / 2f,
+                safeBounds, panelAnchor?.let { clampHiveCenter(it.x * screenW, left, right, cellW / 2f) } ?: centerX,
+                panelAnchor?.let { clampHiveCenter(it.y * screenH, top, bottom, cellH / 2f) } ?: centerY, cellW / 2f, cellH / 2f,
                 with(density) { desiredWidth.toPx() }, with(density) { 220.dp.toPx() },
                 with(density) { 8.dp.toPx() },
             )
@@ -371,14 +394,67 @@ fun ArtStudioScreen(
             viewportTick = viewportTick,
         )
 
+        fun cellCenter(choice: HiveChoice): Offset {
+            val pos = detachedCells[choice]
+            return if (pos != null) Offset(
+                clampHiveCenter(pos.x * screenW, left, right, cellW / 2f),
+                clampHiveCenter(pos.y * screenH, top, bottom, cellH / 2f),
+            ) else Offset(centerX, centerY)
+        }
+        fun saveDetached(choice: HiveChoice, position: Offset) {
+            val normalized = Offset(
+                clampHiveCenter(position.x, left, right, cellW / 2f) / screenW,
+                clampHiveCenter(position.y, top, bottom, cellH / 2f) / screenH,
+            )
+            detachedCells[choice] = normalized
+            hivePrefs.edit().putBoolean("detached_${choice.name}", true)
+                .putFloat("${choice.name}_x", normalized.x).putFloat("${choice.name}_y", normalized.y).apply()
+        }
+        fun attach(choice: HiveChoice) {
+            detachedCells.remove(choice)
+            hivePrefs.edit().remove("detached_${choice.name}").remove("${choice.name}_x").remove("${choice.name}_y").apply()
+            if (quickChoice == choice) quickChoice = null
+        }
+        fun openQuick(choice: HiveChoice) {
+            if (ui.effectActive) closeEffectSession(commit = false)
+            ui = when (choice) {
+                HiveChoice.Brush -> ui.copy(tool = StudioTool.Brush, popover = null)
+                HiveChoice.Eraser -> ui.copy(tool = StudioTool.Eraser, popover = null)
+                else -> ui.copy(popover = null)
+            }
+            hiveExpanded = false
+            quickChoice = if (quickChoice == choice) null else choice
+        }
+        fun openDetails(choice: HiveChoice, effectTab: EffectPanelTab = EffectPanelTab.Hsb) {
+            val anchor = cellCenter(choice)
+            panelAnchor = Offset(anchor.x / screenW, anchor.y / screenH)
+            quickChoice = null
+            when (choice) {
+                HiveChoice.Brush, HiveChoice.Eraser -> ui = ui.copy(popover = StudioPopover.Brush)
+                HiveChoice.Color -> ui = ui.copy(popover = StudioPopover.Color)
+                HiveChoice.Layers -> ui = ui.copy(popover = StudioPopover.Layers)
+                HiveChoice.Actions -> ui = ui.copy(popover = StudioPopover.Actions)
+                HiveChoice.Effects -> {
+                    canvasView?.beginEffectSession()
+                    ui = ui.copy(effectActive = true, popover = StudioPopover.Adjustments, filter = FilterDraft(tab = effectTab))
+                }
+            }
+        }
         HivePalette(
             centerX = centerX, centerY = centerY, cellWidthPx = cellW, cellHeightPx = cellH,
             expanded = hiveExpanded, color = ui.color,
             brushSelected = ui.tool == StudioTool.Brush && !ui.effectActive,
             eraserSelected = ui.tool == StudioTool.Eraser && !ui.effectActive,
+            detached = detachedCells.keys.toSet(),
+            onDetach = { choice, dx, dy ->
+                val item = hiveItems.first { it.choice == choice }
+                quickChoice = null
+                saveDetached(choice, Offset(centerX + item.x * cellW + dx, centerY + item.y * cellH + dy))
+            },
             onToggle = {
                 if (ui.effectActive) closeEffectSession(commit = false)
                 ui = ui.copy(popover = null)
+                quickChoice = null
                 hiveExpanded = !hiveExpanded
             },
             onMove = { dx, dy ->
@@ -388,22 +464,70 @@ fun ArtStudioScreen(
                     top, bottom, radiusY) / screenH).coerceIn(0f, 1f)
             },
             onMoveEnd = { hivePrefs.edit().putFloat("x", hiveX).putFloat("y", hiveY).apply() },
-            onChoose = { choice ->
-                if (ui.effectActive) closeEffectSession(commit = false)
-                hiveExpanded = false
-                when (choice) {
-                    HiveChoice.Brush -> ui = ui.copy(tool = StudioTool.Brush, popover = StudioPopover.Brush)
-                    HiveChoice.Eraser -> ui = ui.copy(tool = StudioTool.Eraser, popover = StudioPopover.Brush)
-                    HiveChoice.Color -> ui = ui.copy(popover = StudioPopover.Color)
-                    HiveChoice.Layers -> ui = ui.copy(popover = StudioPopover.Layers)
-                    HiveChoice.Actions -> ui = ui.copy(popover = StudioPopover.Actions)
-                    HiveChoice.Effects -> {
-                        canvasView?.beginEffectSession()
-                        ui = ui.copy(effectActive = true, popover = StudioPopover.Adjustments, filter = FilterDraft())
-                    }
-                }
-            },
+            onChoose = { openQuick(it) },
         )
+        hiveItems.forEach { item ->
+            if (item.choice in detachedCells) {
+                val position = cellCenter(item.choice)
+                DetachedHiveCell(item, position.x, position.y, cellW, cellH,
+                    selected = !ui.effectActive && ((item.choice == HiveChoice.Brush && ui.tool == StudioTool.Brush) ||
+                        (item.choice == HiveChoice.Eraser && ui.tool == StudioTool.Eraser)),
+                    swatch = if (item.choice == HiveChoice.Color) ui.color else null,
+                    onChoose = { openQuick(item.choice) },
+                    onMove = { dx, dy ->
+                        val pos = cellCenter(item.choice)
+                        detachedCells[item.choice] = Offset(
+                            clampHiveCenter(pos.x + dx, left, right, cellW / 2f) / screenW,
+                            clampHiveCenter(pos.y + dy, top, bottom, cellH / 2f) / screenH,
+                        )
+                        quickChoice = null
+                    },
+                    onMoveEnd = {
+                        val pos = cellCenter(item.choice)
+                        if (shouldReconnect(pos.x, pos.y, centerX, centerY,
+                                centerX + item.x * cellW, centerY + item.y * cellH, cellW * 0.7f)) {
+                            attach(item.choice)
+                        } else saveDetached(item.choice, pos)
+                    },
+                    onAttach = { attach(item.choice) },
+                )
+            }
+        }
+        quickChoice?.let { choice ->
+            val anchor = cellCenter(choice)
+            val close = HiveQuickAction("Close", Icons.Outlined.Close) { quickChoice = null }
+            val more = HiveQuickAction("More", Icons.Outlined.MoreHoriz) { openDetails(choice) }
+            val quickActions = when (choice) {
+                HiveChoice.Brush, HiveChoice.Eraser -> listOf(
+                    HiveQuickAction("Size −", Icons.Outlined.Remove) { ui = ui.copy(sizePx = (ui.sizePx / 1.3f).coerceAtLeast(0.5f)) },
+                    HiveQuickAction("Size +", Icons.Outlined.Add) { ui = ui.copy(sizePx = (ui.sizePx * 1.3f).coerceAtMost(256f)) },
+                    HiveQuickAction("${(ui.opacity * 100).roundToInt()}%", Icons.Outlined.Tune) {
+                        ui = ui.copy(opacity = if (ui.opacity > 0.76f) 0.75f else if (ui.opacity > 0.51f) 0.5f else if (ui.opacity > 0.26f) 0.25f else 1f)
+                    }, more, close,
+                )
+                HiveChoice.Color -> listOf(
+                    HiveQuickAction("Recent", Icons.Outlined.Palette) { ui.recentColors.getOrNull(1)?.let { ui = ui.withColor(it) } },
+                    HiveQuickAction("Pick", Icons.Outlined.Colorize) { ui = ui.copy(eyedropperArmed = true); quickChoice = null },
+                    HiveQuickAction("Black", Icons.Outlined.Palette) { ui = ui.withColor(Color.Black) }, more, close,
+                )
+                HiveChoice.Layers -> listOf(
+                    HiveQuickAction("Add", Icons.Outlined.Add) { canvasView?.editDocument { canvasView?.glAddLayer() } },
+                    HiveQuickAction("Copy", Icons.Outlined.ContentCopy) { layers.firstOrNull { it.selected }?.let { layer -> canvasView?.editDocument { canvasView?.glDuplicateLayer(layer.id) } } },
+                    HiveQuickAction("Visible", Icons.Outlined.Visibility) { layers.firstOrNull { it.selected }?.let { layer -> canvasView?.editDocument { canvasView?.glSetLayerVisible(layer.id, !layer.visible) } } }, more, close,
+                )
+                HiveChoice.Effects -> listOf(
+                    HiveQuickAction("HSB", Icons.Outlined.Tune) { openDetails(choice, EffectPanelTab.Hsb) },
+                    HiveQuickAction("Blur", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Blur) },
+                    HiveQuickAction("Liquify", Icons.Outlined.AutoAwesome) { openDetails(choice, EffectPanelTab.Liquify) }, more, close,
+                )
+                HiveChoice.Actions -> listOf(
+                    HiveQuickAction("Undo", Icons.Outlined.Undo) { canvasView?.requestUndo() },
+                    HiveQuickAction("Redo", Icons.Outlined.Redo) { canvasView?.requestRedo() },
+                    HiveQuickAction("Fit", Icons.Outlined.CenterFocusStrong) { canvasView?.fitToScreen() }, more, close,
+                )
+            }
+            HiveQuickMenu(anchor.x, anchor.y, cellW, cellH, safeBounds, hiveTint(choice), quickActions)
+        }
 
         if (ui.popover == StudioPopover.Actions) {
             Popover(panelModifier(240.dp), title = "ACTIONS", onClose = { ui = ui.copy(popover = null) }) {
@@ -417,6 +541,7 @@ fun ArtStudioScreen(
                     }
                 }
                 PanelSection("WORKSPACE")
+                if (detachedCells.isNotEmpty()) ActionRow("Reconnect all cells") { HiveChoice.entries.forEach { attach(it) } }
                 ActionRow("Gallery") { leave() }
                 ActionRow("Drawing guides") { ui = ui.copy(popover = StudioPopover.Guides) }
                 ActionRow("Debugger") { ui = ui.copy(debugOpen = !ui.debugOpen, popover = null) }
