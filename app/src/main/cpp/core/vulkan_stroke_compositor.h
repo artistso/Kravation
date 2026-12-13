@@ -1,0 +1,57 @@
+#pragma once
+
+#include <android/asset_manager.h>
+#include <vulkan/vulkan.h>
+#include <cstdint>
+
+class VulkanContext;
+struct SharedStrokeSurface;
+
+class VulkanStrokeCompositor {
+private:
+    VkRenderPass renderPass_ = VK_NULL_HANDLE;
+    VkSampler linearSampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout descSetLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool descPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet descSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;
+
+    VkCommandBuffer cmdBuf_ = VK_NULL_HANDLE;
+    VkFence submitFence_ = VK_NULL_HANDLE;
+
+    VkFramebuffer cachedFramebuffer_ = VK_NULL_HANDLE;
+    VkImageView cachedCanvasView_ = VK_NULL_HANDLE;
+    VkImageView cachedStrokeView_ = VK_NULL_HANDLE;
+    uint32_t cachedWidth_ = 0;
+    uint32_t cachedHeight_ = 0;
+
+    bool ensureTargetsBound(
+        VkDevice device,
+        const SharedStrokeSurface& activeStroke,
+        const SharedStrokeSurface& committedCanvas
+    );
+
+public:
+    bool initialize(const VulkanContext& vkCtx, AAssetManager* assetManager);
+    void invalidateCachedFramebuffers(VkDevice device);
+
+    // Zero-copy Vulkan compositing pass: waits on OpenGL ES `eglFenceFd`, blends `activeStroke`
+    // (RGBA16F premultiplied) onto `committedCanvas`, and returns an exported Android sync FD
+    // (-1 if already synchronized on fence fallback).
+    int commitStroke(
+        VulkanContext& vkCtx,
+        SharedStrokeSurface& activeStroke,
+        SharedStrokeSurface& committedCanvas,
+        int eglFenceFd
+    );
+
+    // Clears `committedCanvas` to transparent RGBA16F (0,0,0,0) in Vulkan and returns sync FD.
+    int clearCanvas(
+        VulkanContext& vkCtx,
+        SharedStrokeSurface& committedCanvas,
+        int eglFenceFd = -1
+    );
+
+    void destroy(VkDevice device);
+};
