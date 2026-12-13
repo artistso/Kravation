@@ -1,0 +1,3 @@
+{
+  "install": "bash scripts/cloud-android-setup.sh"
+}
