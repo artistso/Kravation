@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "GlesStrokeRenderer", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "GlesStrokeRenderer", __VA_ARGS__)
@@ -41,7 +42,7 @@ GLuint compileGlShader(GLenum type, const char* src) {
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char log[512];
+        char log[1024];
         glGetShaderInfoLog(s, sizeof(log), nullptr, log);
         LOGE("Shader compile error: %s", log);
         glDeleteShader(s);
@@ -69,7 +70,7 @@ GLuint linkGlProgram(const char* vertSrc, const char* fragSrc) {
     GLint linked = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &linked);
     if (!linked) {
-        char log[512];
+        char log[1024];
         glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
         LOGE("Program link error: %s", log);
         glDeleteProgram(prog);
@@ -78,7 +79,6 @@ GLuint linkGlProgram(const char* vertSrc, const char* fragSrc) {
     return prog;
 }
 
-// Periodic hash noise for seamless 256x256 paper tooth grain texture
 float hashGridPeriodic(int x, int y, int period, uint32_t seed) {
     int px = ((x % period) + period) % period;
     int py = ((y % period) + period) % period;
@@ -110,6 +110,22 @@ float samplePeriodicValueNoise(float u, float v, int freq, uint32_t seed) {
     return nx0 + sy * (nx1 - nx0);
 }
 
+float smoothstep01(float t) {
+    float x = std::clamp(t, 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+void uploadR8(GLuint tex, int dim, const uint8_t* pixels, bool repeat) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, dim, dim, 0, GL_RED, GL_UNSIGNED_BYTE, pixels);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    GLint wrap = repeat ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+}
+
 } // namespace
 
 bool GlesStrokeRenderer::isContextCurrent() const {
@@ -118,55 +134,69 @@ bool GlesStrokeRenderer::isContextCurrent() const {
 }
 
 void GlesStrokeRenderer::createProceduralBrushTextures() {
-    // 1. 128x128 R8 tapered Studio Ink brush tip silhouette (crisp center + smooth anti-aliased edge)
     constexpr int kShapeDim = 128;
-    std::vector<uint8_t> shapePixels(kShapeDim * kShapeDim);
+    std::vector<uint8_t> studio(kShapeDim * kShapeDim);
+    std::vector<uint8_t> soft(kShapeDim * kShapeDim);
+    std::vector<uint8_t> charcoal(kShapeDim * kShapeDim);
+
     for (int y = 0; y < kShapeDim; ++y) {
         for (int x = 0; x < kShapeDim; ++x) {
             float nx = ((static_cast<float>(x) + 0.5f) / static_cast<float>(kShapeDim)) * 2.0f - 1.0f;
             float ny = ((static_cast<float>(y) + 0.5f) / static_cast<float>(kShapeDim)) * 2.0f - 1.0f;
             float r = std::hypot(nx, ny);
-            // Smoothstep falloff between r=0.72 and r=0.98 for velvety Procreate Studio Pen edge
-            float t = std::clamp((0.98f - r) / (0.98f - 0.72f), 0.0f, 1.0f);
-            float mask = t * t * (3.0f - 2.0f * t);
-            shapePixels[y * kShapeDim + x] = static_cast<uint8_t>(std::lround(mask * 255.0f));
-        }
-    }
 
-    glGenTextures(1, &defaultShapeTex_);
-    glBindTexture(GL_TEXTURE_2D, defaultShapeTex_);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kShapeDim, kShapeDim, 0, GL_RED, GL_UNSIGNED_BYTE, shapePixels.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            float studioT = std::clamp((0.98f - r) / (0.98f - 0.72f), 0.0f, 1.0f);
+            studio[y * kShapeDim + x] = static_cast<uint8_t>(std::lround(smoothstep01(studioT) * 255.0f));
 
-    // 2. 256x256 R8 seamless multi-octave cold-press paper grain texture (GL_REPEAT)
-    constexpr int kGrainDim = 256;
-    std::vector<uint8_t> grainPixels(kGrainDim * kGrainDim);
-    for (int y = 0; y < kGrainDim; ++y) {
-        for (int x = 0; x < kGrainDim; ++x) {
-            float u = static_cast<float>(x) / static_cast<float>(kGrainDim);
-            float v = static_cast<float>(y) / static_cast<float>(kGrainDim);
-            float octave1 = samplePeriodicValueNoise(u, v, 32, 11u);
-            float octave2 = samplePeriodicValueNoise(u, v, 64, 37u);
-            float octave3 = samplePeriodicValueNoise(u, v, 128, 73u);
-            float tooth = 0.78f + 0.22f * (0.45f * octave1 + 0.35f * octave2 + 0.20f * octave3);
-            grainPixels[y * kGrainDim + x] = static_cast<uint8_t>(
-                std::lround(std::clamp(tooth, 0.0f, 1.0f) * 255.0f)
+            float softMask = std::exp(-r * r * 3.4f);
+            float softEdge = 1.0f - smoothstep01((r - 0.92f) / 0.18f);
+            soft[y * kShapeDim + x] = static_cast<uint8_t>(
+                std::lround(std::clamp(softMask * softEdge, 0.0f, 1.0f) * 255.0f)
+            );
+
+            float n = hashGridPeriodic(x, y, kShapeDim, 19u);
+            float edge = 0.78f + 0.16f * n;
+            float charcoalT = std::clamp((edge - r) / 0.22f, 0.0f, 1.0f);
+            float charcoalMask = smoothstep01(charcoalT) * (0.72f + 0.28f * n);
+            charcoal[y * kShapeDim + x] = static_cast<uint8_t>(
+                std::lround(std::clamp(charcoalMask, 0.0f, 1.0f) * 255.0f)
             );
         }
     }
 
-    glGenTextures(1, &defaultGrainTex_);
-    glBindTexture(GL_TEXTURE_2D, defaultGrainTex_);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kGrainDim, kGrainDim, 0, GL_RED, GL_UNSIGNED_BYTE, grainPixels.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glGenTextures(kShapeCount, shapeTextures_);
+    uploadR8(shapeTextures_[0], kShapeDim, studio.data(), false);
+    uploadR8(shapeTextures_[1], kShapeDim, soft.data(), false);
+    uploadR8(shapeTextures_[2], kShapeDim, charcoal.data(), false);
+
+    constexpr int kGrainDim = 256;
+    std::vector<uint8_t> paper(kGrainDim * kGrainDim);
+    std::vector<uint8_t> tooth(kGrainDim * kGrainDim);
+    for (int y = 0; y < kGrainDim; ++y) {
+        for (int x = 0; x < kGrainDim; ++x) {
+            float u = static_cast<float>(x) / static_cast<float>(kGrainDim);
+            float v = static_cast<float>(y) / static_cast<float>(kGrainDim);
+            float fine = 0.45f * samplePeriodicValueNoise(u, v, 32, 11u) +
+                         0.35f * samplePeriodicValueNoise(u, v, 64, 37u) +
+                         0.20f * samplePeriodicValueNoise(u, v, 128, 73u);
+            float paperV = 0.78f + 0.22f * fine;
+            paper[y * kGrainDim + x] = static_cast<uint8_t>(
+                std::lround(std::clamp(paperV, 0.0f, 1.0f) * 255.0f)
+            );
+
+            float coarse = 0.55f * samplePeriodicValueNoise(u, v, 8, 5u) +
+                           0.30f * samplePeriodicValueNoise(u, v, 16, 41u) +
+                           0.15f * samplePeriodicValueNoise(u, v, 32, 91u);
+            float toothV = 0.28f + 0.72f * coarse;
+            tooth[y * kGrainDim + x] = static_cast<uint8_t>(
+                std::lround(std::clamp(toothV, 0.0f, 1.0f) * 255.0f)
+            );
+        }
+    }
+
+    glGenTextures(kGrainCount, grainTextures_);
+    uploadR8(grainTextures_[0], kGrainDim, paper.data(), true);
+    uploadR8(grainTextures_[1], kGrainDim, tooth.data(), true);
 }
 
 bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
@@ -180,7 +210,6 @@ bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
         return true;
     }
 
-    // If GLFrontBufferedRenderer recreated its EGLContext, drop stale GL handles
     boundEglContext_ = currentCtx;
     stampProgram_ = 0;
     blitProgram_ = 0;
@@ -222,9 +251,10 @@ bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
     locBlitViewProj_ = glGetUniformLocation(blitProgram_, "uViewProjMatrix");
     locBlitCanvasSize_ = glGetUniformLocation(blitProgram_, "uCanvasSize");
     locBlitCanvasTex_ = glGetUniformLocation(blitProgram_, "uCanvasTex");
+    locBlitIsolate_ = glGetUniformLocation(blitProgram_, "uIsolateOpacity");
+    locBlitZoom_ = glGetUniformLocation(blitProgram_, "uZoomScale");
 
-    // 1. Setup instanced stamp VAO (unit quad [-1, 1] + 32-byte per-instance BrushStampInstance)
-    const float stampQuadVerts[8] = { -1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f };
+    const float stampQuadVerts[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
     glGenVertexArrays(1, &stampVao_);
     glBindVertexArray(stampVao_);
 
@@ -238,18 +268,19 @@ bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
     glBindBuffer(GL_ARRAY_BUFFER, stampInstanceVbo_);
     glBufferData(GL_ARRAY_BUFFER, 2048 * sizeof(BrushStampInstance), nullptr, GL_STREAM_DRAW);
 
-    // location 1: vec4(posX, posY, radius, rotation)
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(BrushStampInstance), reinterpret_cast<void*>(0));
     glVertexAttribDivisor(1, 1);
 
-    // location 2: vec4(alpha, grainScale, grainOffsetX, grainOffsetY)
     glEnableVertexAttribArray(2);
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(BrushStampInstance), reinterpret_cast<void*>(16));
     glVertexAttribDivisor(2, 1);
 
-    // 2. Setup canvas blit VAO (unit UV quad [0, 1] x [0, 1])
-    const float blitQuadVerts[8] = { 0.f, 0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f };
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(BrushStampInstance), reinterpret_cast<void*>(32));
+    glVertexAttribDivisor(3, 1);
+
+    const float blitQuadVerts[8] = {0.f, 0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f};
     glGenVertexArrays(1, &blitVao_);
     glBindVertexArray(blitVao_);
 
@@ -263,81 +294,158 @@ bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     createProceduralBrushTextures();
-    LOGI("GlesStrokeRenderer initialized on EGLContext=%p", currentCtx);
+    LOGI("GlesStrokeRenderer initialized (3 shapes, 2 grains) on EGLContext=%p", currentCtx);
     return true;
 }
 
-void GlesStrokeRenderer::renderStampBatch(
-    GLuint sharedStrokeFbo,
-    uint32_t logicalW,
-    uint32_t logicalH,
-    const float logicalOrthoMatrix[16],
-    GLuint frontTargetFbo,
-    uint32_t frontBufferW,
-    uint32_t frontBufferH,
-    const float frontViewProjMatrix[16],
+void GlesStrokeRenderer::bindBrushTextures(int shapeId, int grainId) {
+    int shape = std::clamp(shapeId, 0, kShapeCount - 1);
+    int grain = std::clamp(grainId, 0, kGrainCount - 1);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, shapeTextures_[shape]);
+    glUniform1i(locStampShapeTex_, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, grainTextures_[grain]);
+    glUniform1i(locStampGrainTex_, 1);
+}
+
+void GlesStrokeRenderer::drawInstances(
+    GLuint targetFbo,
+    uint32_t viewportW,
+    uint32_t viewportH,
+    const float viewProj[16],
     const float linearRgbaColor[4],
     float grainContrast,
     float grainBlend,
-    const std::vector<BrushStampInstance>& realStamps
+    int shapeId,
+    int grainId,
+    const BrushStampInstance* stamps,
+    size_t stampCount
 ) {
-    if (realStamps.empty() || stampProgram_ == 0) {
+    if (stamps == nullptr || stampCount == 0 || stampProgram_ == 0) {
         return;
     }
 
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_SCISSOR_TEST);
-    glEnable(GL_BLEND);
-    // Premultiplied linear alpha blending
-    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(0, 0, static_cast<GLsizei>(viewportW), static_cast<GLsizei>(viewportH));
     glUseProgram(stampProgram_);
     glBindVertexArray(stampVao_);
 
-    // Upload stamp instances via buffer orphaning (zero stall against previous frame)
     glBindBuffer(GL_ARRAY_BUFFER, stampInstanceVbo_);
-    size_t byteSize = realStamps.size() * sizeof(BrushStampInstance);
+    size_t byteSize = stampCount * sizeof(BrushStampInstance);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(byteSize), nullptr, GL_STREAM_DRAW);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(byteSize), realStamps.data());
+    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(byteSize), stamps);
 
-    glUniform2f(locStampCanvasSize_, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    glUniformMatrix4fv(locStampViewProj_, 1, GL_FALSE, viewProj);
+    glUniform2f(locStampCanvasSize_, static_cast<float>(viewportW), static_cast<float>(viewportH));
     glUniform4fv(locStampBrushColor_, 1, linearRgbaColor);
     glUniform1f(locStampGrainContrast_, grainContrast);
     glUniform1f(locStampGrainBlend_, grainBlend);
+    bindBrushTextures(shapeId, grainId);
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, defaultShapeTex_);
-    glUniform1i(locStampShapeTex_, 0);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(stampCount));
+    glBindVertexArray(0);
+}
 
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, defaultGrainTex_);
-    glUniform1i(locStampGrainTex_, 1);
-
-    // Pass A: Accumulate real stamps into SharedStrokeSurface AHardwareBuffer FBO (for Vulkan commit)
-    if (sharedStrokeFbo != 0) {
-        glBindFramebuffer(GL_FRAMEBUFFER, sharedStrokeFbo);
-        glViewport(0, 0, static_cast<GLsizei>(logicalW), static_cast<GLsizei>(logicalH));
-        glUniformMatrix4fv(locStampViewProj_, 1, GL_FALSE, logicalOrthoMatrix);
-        glDrawArraysInstanced(
-            GL_TRIANGLE_STRIP,
-            0,
-            4,
-            static_cast<GLsizei>(realStamps.size())
-        );
+void GlesStrokeRenderer::renderRealStampsToStrokeSurface(
+    GLuint sharedStrokeFbo,
+    uint32_t logicalW,
+    uint32_t logicalH,
+    const float canvasOrtho[16],
+    const float linearRgbaColor[4],
+    float grainContrast,
+    float grainBlend,
+    int shapeId,
+    int grainId,
+    const std::vector<BrushStampInstance>& realStamps
+) {
+    if (realStamps.empty() || sharedStrokeFbo == 0 || stampProgram_ == 0) {
+        return;
     }
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    drawInstances(
+        sharedStrokeFbo,
+        logicalW,
+        logicalH,
+        canvasOrtho,
+        linearRgbaColor,
+        grainContrast,
+        grainBlend,
+        shapeId,
+        grainId,
+        realStamps.data(),
+        realStamps.size()
+    );
+}
 
-    // Pass B: Render immediate delta into GLFrontBufferedRenderer target FBO for <4ms stylus response
+void GlesStrokeRenderer::presentActiveStrokeToFrontBuffer(
+    GLuint strokeTexture,
+    uint32_t logicalW,
+    uint32_t logicalH,
+    GLuint frontTargetFbo,
+    uint32_t frontBufferW,
+    uint32_t frontBufferH,
+    const float frontViewProj[16],
+    float isolateOpacity,
+    const float linearRgbaColor[4],
+    float grainContrast,
+    float grainBlend,
+    int shapeId,
+    int grainId,
+    const std::vector<BrushStampInstance>& predictedStamps,
+    bool scissorPredicted,
+    int scissorX,
+    int scissorY,
+    int scissorW,
+    int scissorH
+) {
     glBindFramebuffer(GL_FRAMEBUFFER, frontTargetFbo);
     glViewport(0, 0, static_cast<GLsizei>(frontBufferW), static_cast<GLsizei>(frontBufferH));
-    glUniformMatrix4fv(locStampViewProj_, 1, GL_FALSE, frontViewProjMatrix);
-    glDrawArraysInstanced(
-        GL_TRIANGLE_STRIP,
-        0,
-        4,
-        static_cast<GLsizei>(realStamps.size())
-    );
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
 
-    glBindVertexArray(0);
+    if (strokeTexture != 0 && blitProgram_ != 0 && logicalW > 0 && logicalH > 0) {
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(blitProgram_);
+        glBindVertexArray(blitVao_);
+        glUniformMatrix4fv(locBlitViewProj_, 1, GL_FALSE, frontViewProj);
+        glUniform2f(locBlitCanvasSize_, static_cast<float>(logicalW), static_cast<float>(logicalH));
+        glUniform1f(locBlitIsolate_, isolateOpacity);
+        glUniform1f(locBlitZoom_, 0.0f);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, strokeTexture);
+        glUniform1i(locBlitCanvasTex_, 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
+    }
+
+    if (!predictedStamps.empty() && scissorPredicted && scissorW > 0 && scissorH > 0) {
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(scissorX, scissorY, scissorW, scissorH);
+        drawInstances(
+            frontTargetFbo,
+            frontBufferW,
+            frontBufferH,
+            frontViewProj,
+            linearRgbaColor,
+            grainContrast,
+            grainBlend,
+            shapeId,
+            grainId,
+            predictedStamps.data(),
+            predictedStamps.size()
+        );
+        glDisable(GL_SCISSOR_TEST);
+    }
 }
 
 void GlesStrokeRenderer::renderCommittedCanvasToTarget(
@@ -347,14 +455,14 @@ void GlesStrokeRenderer::renderCommittedCanvasToTarget(
     GLuint multiTargetFbo,
     uint32_t multiBufferW,
     uint32_t multiBufferH,
-    const float multiViewProjMatrix[16]
+    const float multiViewProjMatrix[16],
+    float zoomScale
 ) {
     glBindFramebuffer(GL_FRAMEBUFFER, multiTargetFbo);
     glViewport(0, 0, static_cast<GLsizei>(multiBufferW), static_cast<GLsizei>(multiBufferH));
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
 
-    // Kravation dark studio slate canvas backdrop (#14161B)
     glClearColor(0.078f, 0.086f, 0.106f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
@@ -367,9 +475,10 @@ void GlesStrokeRenderer::renderCommittedCanvasToTarget(
 
     glUseProgram(blitProgram_);
     glBindVertexArray(blitVao_);
-
     glUniformMatrix4fv(locBlitViewProj_, 1, GL_FALSE, multiViewProjMatrix);
     glUniform2f(locBlitCanvasSize_, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    glUniform1f(locBlitIsolate_, 1.0f);
+    glUniform1f(locBlitZoom_, zoomScale);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, committedCanvasTexId);
@@ -397,7 +506,6 @@ int GlesStrokeRenderer::exportCommitFenceFd() {
         return -1;
     }
 
-    // Crucial: glFlush() must be called BEFORE duping a native fence FD on Android!
     glFlush();
     int fenceFd = pfnEglDupNativeFenceFDANDROID_(dpy, sync);
     pfnEglDestroySyncKHR_(dpy, sync);
@@ -415,7 +523,6 @@ void GlesStrokeRenderer::waitOnVulkanFenceFd(int syncFd) {
         return;
     }
 
-    // Ownership of syncFd transfers to EGL on successful eglCreateSyncKHR
     EGLint attrs[] = {
         EGL_SYNC_NATIVE_FENCE_FD_ANDROID, syncFd,
         EGL_NONE,
@@ -450,20 +557,19 @@ void GlesStrokeRenderer::clearFboTransparent(GLuint fbo, uint32_t w, uint32_t h)
 
 void GlesStrokeRenderer::destroyGl() {
     if (eglGetCurrentContext() != EGL_NO_CONTEXT && eglGetCurrentContext() == boundEglContext_) {
-        if (defaultShapeTex_) glDeleteTextures(1, &defaultShapeTex_);
-        if (defaultGrainTex_) glDeleteTextures(1, &defaultGrainTex_);
+        glDeleteTextures(kShapeCount, shapeTextures_);
+        glDeleteTextures(kGrainCount, grainTextures_);
         if (stampInstanceVbo_) glDeleteBuffers(1, &stampInstanceVbo_);
         if (stampQuadVbo_) glDeleteBuffers(1, &stampQuadVbo_);
         if (stampVao_) glDeleteVertexArrays(1, &stampVao_);
         if (stampProgram_) glDeleteProgram(stampProgram_);
-
         if (blitQuadVbo_) glDeleteBuffers(1, &blitQuadVbo_);
         if (blitVao_) glDeleteVertexArrays(1, &blitVao_);
         if (blitProgram_) glDeleteProgram(blitProgram_);
     }
 
-    defaultShapeTex_ = 0;
-    defaultGrainTex_ = 0;
+    for (int i = 0; i < kShapeCount; ++i) shapeTextures_[i] = 0;
+    for (int i = 0; i < kGrainCount; ++i) grainTextures_[i] = 0;
     stampInstanceVbo_ = 0;
     stampQuadVbo_ = 0;
     stampVao_ = 0;

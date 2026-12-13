@@ -39,22 +39,64 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return if (h != 0L) nativeGetGpuStatus(h) else "Destroyed"
     }
 
-    fun setBrushSrgbColorAndRadius(
+    fun applyBrushPreset(
         baseRadiusPx: Float,
+        spacingRatio: Float,
+        grainScale: Float,
+        grainTexturized: Boolean,
+        followStrokeAngle: Boolean,
+        pressureCurves: FloatArray,
+        grainContrast: Float,
+        grainBlend: Float,
+        shapeId: Int,
+        grainId: Int,
         srgbR: Float,
         srgbG: Float,
         srgbB: Float,
-        opacity: Float = 1.0f
+        opacity: Float,
     ) {
         val h = nativeHandle
-        if (h != 0L) {
-            nativeSetBrushParams(
+        if (h != 0L && pressureCurves.size >= 8) {
+            nativeApplyBrushPreset(
                 h,
                 baseRadiusPx,
+                spacingRatio,
+                grainScale,
+                grainTexturized,
+                followStrokeAngle,
+                pressureCurves,
+                grainContrast,
+                grainBlend,
+                shapeId,
+                grainId,
                 srgbChannelToLinear(srgbR),
                 srgbChannelToLinear(srgbG),
                 srgbChannelToLinear(srgbB),
                 opacity
+            )
+        }
+    }
+
+    fun setViewport(
+        canvasToScreen: FloatArray,
+        screenToCanvas: FloatArray,
+        viewWidth: Float,
+        viewHeight: Float,
+        canvasWidth: Float,
+        canvasHeight: Float,
+        tileOut: IntArray,
+    ) {
+        val h = nativeHandle
+        if (h != 0L) {
+            nativeSetViewport(
+                h,
+                canvasToScreen,
+                screenToCanvas,
+                viewWidth,
+                viewHeight,
+                canvasWidth,
+                canvasHeight,
+                tileOut
             )
         }
     }
@@ -115,6 +157,21 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    fun undoOnGlThread(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeUndoStroke(h)
+    }
+
+    fun redoOnGlThread(): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeRedoStroke(h)
+    }
+
+    fun packHistoryCounts(): Int {
+        val h = nativeHandle
+        return if (h != 0L) nativePackHistoryCounts(h) else 0
+    }
+
     fun cancelStrokeOnGlThread() {
         val h = nativeHandle
         if (h != 0L) {
@@ -146,13 +203,32 @@ class NativeRendererBridge(assetManager: AssetManager) {
 
     private external fun nativeCreateEngine(assetManager: AssetManager): Long
     private external fun nativeGetGpuStatus(handle: Long): String
-    private external fun nativeSetBrushParams(
+    private external fun nativeApplyBrushPreset(
         handle: Long,
         baseRadiusPx: Float,
+        spacingRatio: Float,
+        grainScale: Float,
+        grainTexturized: Boolean,
+        followStrokeAngle: Boolean,
+        curves: FloatArray,
+        grainContrast: Float,
+        grainBlend: Float,
+        shapeId: Int,
+        grainId: Int,
         linearR: Float,
         linearG: Float,
         linearB: Float,
-        opacity: Float
+        opacity: Float,
+    )
+    private external fun nativeSetViewport(
+        handle: Long,
+        canvasToScreen: FloatArray,
+        screenToCanvas: FloatArray,
+        viewWidth: Float,
+        viewHeight: Float,
+        canvasWidth: Float,
+        canvasHeight: Float,
+        tileOut: IntArray,
     )
     private external fun nativeBeginStroke(handle: Long)
     private external fun nativeDrawFrontBuffer(
@@ -176,6 +252,9 @@ class NativeRendererBridge(assetManager: AssetManager) {
         transform: FloatArray,
         hasActiveStrokeToCommit: Boolean
     )
+    private external fun nativeUndoStroke(handle: Long): Boolean
+    private external fun nativeRedoStroke(handle: Long): Boolean
+    private external fun nativePackHistoryCounts(handle: Long): Int
     private external fun nativeCancelStrokeOnGlThread(handle: Long)
     private external fun nativeClearCanvasOnGlThread(handle: Long)
     private external fun nativeReleaseGlResources(handle: Long)

@@ -39,10 +39,12 @@ public:
     // Zero-copy Vulkan compositing pass: waits on OpenGL ES `eglFenceFd`, blends `activeStroke`
     // (RGBA16F premultiplied) onto `committedCanvas`, and returns an exported Android sync FD
     // (-1 if already synchronized on fence fallback).
+    // `masterOpacity` is applied once so overlapping stamps cannot build past the brush opacity.
     int commitStroke(
         VulkanContext& vkCtx,
         SharedStrokeSurface& activeStroke,
         SharedStrokeSurface& committedCanvas,
+        float masterOpacity,
         int eglFenceFd
     );
 

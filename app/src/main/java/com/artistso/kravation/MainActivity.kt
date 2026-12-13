@@ -9,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -22,6 +23,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,8 +41,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.artistso.kravation.bridge.NativeRendererBridge
 import com.artistso.kravation.input.LowLatencyCanvasView
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
-private data class SwatchPreset(
+private class SwatchPreset(
     val name: String,
     val color: Color,
     val r: Float,
@@ -48,7 +52,7 @@ private data class SwatchPreset(
     val b: Float
 )
 
-private val Phase1Swatches = listOf(
+private val StudioSwatches = listOf(
     SwatchPreset("Chalk", Color(0xFFF6F8FC), 0.965f, 0.973f, 0.988f),
     SwatchPreset("Cyan", Color(0xFF38BDF8), 0.220f, 0.741f, 0.973f),
     SwatchPreset("Coral", Color(0xFFFB7185), 0.984f, 0.443f, 0.522f),
@@ -56,12 +60,76 @@ private val Phase1Swatches = listOf(
     SwatchPreset("Mint", Color(0xFF34D399), 0.204f, 0.827f, 0.600f)
 )
 
-private data class SizePreset(val label: String, val radiusPx: Float)
+private class SizePreset(val label: String, val radiusPx: Float)
 
-private val Phase1Sizes = listOf(
-    SizePreset("S", 8f),
-    SizePreset("M", 18f),
-    SizePreset("L", 38f)
+private val StudioSizes = listOf(
+    SizePreset("S", 10f),
+    SizePreset("M", 22f),
+    SizePreset("L", 46f)
+)
+
+private class BrushPresetUi(
+    val name: String,
+    val radiusScale: Float,
+    val spacingRatio: Float,
+    val grainScale: Float,
+    val grainLocked: Boolean,
+    val followAngle: Boolean,
+    val sizeCurve: FloatArray,
+    val alphaCurve: FloatArray,
+    val grainContrast: Float,
+    val grainBlend: Float,
+    val opacity: Float,
+    val shapeId: Int,
+    val grainId: Int,
+)
+
+private val StudioBrushes = listOf(
+    BrushPresetUi(
+        name = "Studio Pen",
+        radiusScale = 0.72f,
+        spacingRatio = 0.08f,
+        grainScale = 2.4f,
+        grainLocked = true,
+        followAngle = true,
+        sizeCurve = floatArrayOf(0.12f, 0.34f, 0.72f, 1.0f),
+        alphaCurve = floatArrayOf(0.72f, 0.86f, 0.96f, 1.0f),
+        grainContrast = 0.40f,
+        grainBlend = 0.0f,
+        opacity = 1.0f,
+        shapeId = 0,
+        grainId = 0,
+    ),
+    BrushPresetUi(
+        name = "Watercolor",
+        radiusScale = 1.85f,
+        spacingRatio = 0.20f,
+        grainScale = 1.35f,
+        grainLocked = true,
+        followAngle = false,
+        sizeCurve = floatArrayOf(0.62f, 0.78f, 0.92f, 1.0f),
+        alphaCurve = floatArrayOf(0.28f, 0.42f, 0.58f, 0.72f),
+        grainContrast = 1.05f,
+        grainBlend = 0.0f,
+        opacity = 0.32f,
+        shapeId = 1,
+        grainId = 0,
+    ),
+    BrushPresetUi(
+        name = "Charcoal",
+        radiusScale = 1.25f,
+        spacingRatio = 0.09f,
+        grainScale = 0.72f,
+        grainLocked = true,
+        followAngle = true,
+        sizeCurve = floatArrayOf(0.22f, 0.48f, 0.78f, 1.0f),
+        alphaCurve = floatArrayOf(0.30f, 0.55f, 0.82f, 1.0f),
+        grainContrast = 1.70f,
+        grainBlend = 1.0f,
+        opacity = 0.90f,
+        shapeId = 2,
+        grainId = 1,
+    ),
 )
 
 class MainActivity : ComponentActivity() {
@@ -71,7 +139,6 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        // Immersive distraction-free tablet workspace
         WindowCompat.getInsetsController(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -81,7 +148,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                KravationPhase1Workspace(nativeBridge = nativeBridge)
+                KravationStudioWorkspace(nativeBridge = nativeBridge)
             }
         }
     }
@@ -95,27 +162,47 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun KravationPhase1Workspace(nativeBridge: NativeRendererBridge) {
+private fun KravationStudioWorkspace(nativeBridge: NativeRendererBridge) {
     var canvasViewRef by remember { mutableStateOf<LowLatencyCanvasView?>(null) }
     var selectedSwatchIndex by remember { mutableIntStateOf(0) }
     var selectedSizeIndex by remember { mutableIntStateOf(1) }
+    var selectedBrushIndex by remember { mutableIntStateOf(0) }
+    var grainLocked by remember { mutableStateOf(true) }
+    var heightTooth by remember { mutableStateOf(false) }
     var stylusOnly by remember { mutableStateOf(false) }
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var rotationDeg by remember { mutableFloatStateOf(0f) }
+    var tileMinX by remember { mutableIntStateOf(0) }
+    var tileMinY by remember { mutableIntStateOf(0) }
+    var tileMaxX by remember { mutableIntStateOf(0) }
+    var tileMaxY by remember { mutableIntStateOf(0) }
+    var undoCount by remember { mutableIntStateOf(0) }
+    var redoCount by remember { mutableIntStateOf(0) }
     val gpuBadgeText = remember(nativeBridge) { nativeBridge.getGpuStatus() }
 
-    LaunchedEffect(selectedSwatchIndex, selectedSizeIndex) {
-        val swatch = Phase1Swatches[selectedSwatchIndex]
-        val size = Phase1Sizes[selectedSizeIndex]
-        nativeBridge.setBrushSrgbColorAndRadius(
-            baseRadiusPx = size.radiusPx,
+    LaunchedEffect(selectedBrushIndex, selectedSwatchIndex, selectedSizeIndex, grainLocked, heightTooth) {
+        val brush = StudioBrushes[selectedBrushIndex]
+        val swatch = StudioSwatches[selectedSwatchIndex]
+        val size = StudioSizes[selectedSizeIndex]
+        val curves = FloatArray(8)
+        brush.sizeCurve.copyInto(curves, 0, 0, 4)
+        brush.alphaCurve.copyInto(curves, 4, 0, 4)
+        nativeBridge.applyBrushPreset(
+            baseRadiusPx = size.radiusPx * brush.radiusScale,
+            spacingRatio = brush.spacingRatio,
+            grainScale = brush.grainScale,
+            grainTexturized = grainLocked,
+            followStrokeAngle = brush.followAngle,
+            pressureCurves = curves,
+            grainContrast = brush.grainContrast,
+            grainBlend = if (heightTooth) 1f else 0f,
+            shapeId = brush.shapeId,
+            grainId = brush.grainId,
             srgbR = swatch.r,
             srgbG = swatch.g,
             srgbB = swatch.b,
-            opacity = 1.0f
+            opacity = brush.opacity,
         )
-    }
-
-    LaunchedEffect(stylusOnly, canvasViewRef) {
-        canvasViewRef?.stylusOnlyMode = stylusOnly
     }
 
     Box(
@@ -131,6 +218,22 @@ private fun KravationPhase1Workspace(nativeBridge: NativeRendererBridge) {
                 }
             },
             modifier = Modifier.fillMaxSize(),
+            update = { view ->
+                view.stylusOnlyMode = stylusOnly
+                view.onViewportChanged = { z, rot, minX, minY, maxX, maxY ->
+                    zoom = z
+                    rotationDeg = rot
+                    tileMinX = minX
+                    tileMinY = minY
+                    tileMaxX = maxX
+                    tileMaxY = maxY
+                }
+                view.onHistoryChanged = { undo, redo ->
+                    undoCount = undo
+                    redoCount = redo
+                }
+                view.publishViewport()
+            },
             onRelease = { view ->
                 if (canvasViewRef === view) {
                     canvasViewRef = null
@@ -139,30 +242,91 @@ private fun KravationPhase1Workspace(nativeBridge: NativeRendererBridge) {
             }
         )
 
-        // Compact floating Phase 1 studio pill (GPU verification, swatches, brush size, palm mode, clear)
         Surface(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 14.dp, end = 16.dp),
-            shape = RoundedCornerShape(24.dp),
+                .padding(top = 12.dp, end = 12.dp),
+            shape = RoundedCornerShape(22.dp),
             color = Color(0xCC1E222B),
             tonalElevation = 6.dp
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "Kravation · $gpuBadgeText",
-                    color = Color(0xFFB8C2D6),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Kravation · $gpuBadgeText",
+                        color = Color(0xFFB8C2D6),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    HudChip(
+                        label = zoomLabel(zoom, rotationDeg, tileMinX, tileMinY, tileMaxX, tileMaxY),
+                        selected = false,
+                        onClick = { canvasViewRef?.fitToScreen() }
+                    )
+                    HudChip(label = "Fit", selected = false, onClick = { canvasViewRef?.fitToScreen() })
+                    HudChip(
+                        label = if (undoCount > 0) "Undo $undoCount" else "Undo",
+                        selected = undoCount > 0,
+                        onClick = { canvasViewRef?.requestUndo() }
+                    )
+                    HudChip(
+                        label = if (redoCount > 0) "Redo $redoCount" else "Redo",
+                        selected = redoCount > 0,
+                        onClick = { canvasViewRef?.requestRedo() }
+                    )
+                    HudChip(
+                        label = "Clear",
+                        selected = false,
+                        tint = Color(0x33F43F5E),
+                        textColor = Color(0xFFFDA4AF),
+                        onClick = { canvasViewRef?.clearCanvas() }
+                    )
+                    HudChip(
+                        label = if (stylusOnly) "Stylus Only" else "Stylus + Touch",
+                        selected = stylusOnly,
+                        onClick = { stylusOnly = !stylusOnly }
+                    )
+                }
 
-                // Color swatches
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Phase1Swatches.forEachIndexed { idx, swatch ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StudioBrushes.forEachIndexed { idx, brush ->
+                        HudChip(
+                            label = brush.name,
+                            selected = idx == selectedBrushIndex,
+                            onClick = {
+                                selectedBrushIndex = idx
+                                grainLocked = brush.grainLocked
+                                heightTooth = brush.grainBlend >= 0.5f
+                            }
+                        )
+                    }
+                    HudChip(
+                        label = if (grainLocked) "Grain Lock" else "Grain Move",
+                        selected = grainLocked,
+                        onClick = { grainLocked = !grainLocked }
+                    )
+                    HudChip(
+                        label = if (heightTooth) "Height" else "Multiply",
+                        selected = heightTooth,
+                        onClick = { heightTooth = !heightTooth }
+                    )
+                    StudioSizes.forEachIndexed { idx, size ->
+                        HudChip(
+                            label = size.label,
+                            selected = idx == selectedSizeIndex,
+                            onClick = { selectedSizeIndex = idx }
+                        )
+                    }
+                    StudioSwatches.forEachIndexed { idx, swatch ->
                         val isSelected = idx == selectedSwatchIndex
                         Box(
                             modifier = Modifier
@@ -178,67 +342,47 @@ private fun KravationPhase1Workspace(nativeBridge: NativeRendererBridge) {
                         )
                     }
                 }
-
-                // Size pills
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Phase1Sizes.forEachIndexed { idx, sizePreset ->
-                        val isSelected = idx == selectedSizeIndex
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    if (isSelected) Color(0xFF3B82F6) else Color(0x33FFFFFF)
-                                )
-                                .clickable { selectedSizeIndex = idx }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = sizePreset.label,
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
-
-                // Input mode toggle (Stylus+Touch vs strict Stylus Only)
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (stylusOnly) Color(0xFF10B981) else Color(0x33FFFFFF)
-                        )
-                        .clickable { stylusOnly = !stylusOnly }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (stylusOnly) "Stylus Only" else "Stylus + Touch",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                // Clear canvas button
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x33F43F5E))
-                        .clickable { canvasViewRef?.clearCanvas() }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Clear",
-                        color = Color(0xFFFDA4AF),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
             }
         }
     }
+}
+
+@Composable
+private fun HudChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    tint: Color = if (selected) Color(0xFF3B82F6) else Color(0x33FFFFFF),
+    textColor: Color = Color.White,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(tint)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = textColor,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+private fun zoomLabel(
+    zoom: Float,
+    rotationDeg: Float,
+    minTx: Int,
+    minTy: Int,
+    maxTx: Int,
+    maxTy: Int,
+): String {
+    val pct = (zoom * 100f).roundToInt().coerceAtLeast(1)
+    val wrapped = ((rotationDeg % 360f) + 360f) % 360f
+    val rot = wrapped.roundToInt() % 360
+    val angle = if (abs(wrapped) < 0.5f || abs(wrapped - 360f) < 0.5f) "" else " ${rot}°"
+    return "$pct%$angle  $minTx–$maxTx×$minTy–$maxTy"
 }
