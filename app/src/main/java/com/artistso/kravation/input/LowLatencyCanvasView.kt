@@ -84,6 +84,16 @@ class LowLatencyCanvasView(
     @Volatile
     var stylusOnlyMode: Boolean = false
 
+    @Volatile
+    var eyedropperArmed: Boolean = false
+
+    var onColorSampled: ((argb: Int) -> Unit)? = null
+
+    var documentCanvasWidth: Int = 0
+        private set
+    var documentCanvasHeight: Int = 0
+        private set
+
     private var stylusHovering = false
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var activeStrokeIsStylus: Boolean = false
@@ -202,7 +212,9 @@ class LowLatencyCanvasView(
                 systemGestureExclusionRect.set(0, 0, w, h)
                 systemGestureExclusionRects = exclusionRectList
             }
-            gestureController.setTargetSizes(w.toFloat(), h.toFloat(), w.toFloat(), h.toFloat())
+            val canvasW = if (documentCanvasWidth > 0) documentCanvasWidth.toFloat() else w.toFloat()
+            val canvasH = if (documentCanvasHeight > 0) documentCanvasHeight.toFloat() else h.toFloat()
+            gestureController.setTargetSizes(w.toFloat(), h.toFloat(), canvasW, canvasH)
             gestureController.fitToScreen()
         }
     }
@@ -220,6 +232,40 @@ class LowLatencyCanvasView(
 
     fun fitToScreen() {
         performFitToScreen()
+    }
+
+    fun setDocumentCanvasSize(widthPx: Int, heightPx: Int) {
+        if (widthPx <= 0 || heightPx <= 0) return
+        if (widthPx == documentCanvasWidth && heightPx == documentCanvasHeight) return
+        documentCanvasWidth = widthPx
+        documentCanvasHeight = heightPx
+        if (width > 0 && height > 0) {
+            gestureController.setTargetSizes(
+                width.toFloat(),
+                height.toFloat(),
+                widthPx.toFloat(),
+                heightPx.toFloat(),
+            )
+            gestureController.fitToScreen()
+        }
+    }
+
+    fun setEraser(erasing: Boolean) {
+        nativeBridge.setErasing(erasing)
+    }
+
+    fun retireDocument(thumbnailWebp: ByteArray?) {
+        val renderer = frontBufferedRenderer
+        if (renderer == null) {
+            nativeBridge.retireDocument(thumbnailWebp)
+            return
+        }
+        val latch = CountDownLatch(1)
+        renderer.execute {
+            nativeBridge.retireDocument(thumbnailWebp)
+            latch.countDown()
+        }
+        latch.await(2, TimeUnit.SECONDS)
     }
 
     fun requestUndo() {
@@ -260,8 +306,8 @@ class LowLatencyCanvasView(
             screenToCanvas = screenToCanvasValues,
             viewWidth = width.toFloat().coerceAtLeast(1f),
             viewHeight = height.toFloat().coerceAtLeast(1f),
-            canvasWidth = width.toFloat().coerceAtLeast(1f),
-            canvasHeight = height.toFloat().coerceAtLeast(1f),
+            canvasWidth = if (documentCanvasWidth > 0) documentCanvasWidth.toFloat() else width.toFloat().coerceAtLeast(1f),
+            canvasHeight = if (documentCanvasHeight > 0) documentCanvasHeight.toFloat() else height.toFloat().coerceAtLeast(1f),
             tileOut = tileRange,
         )
         val zoom = gestureController.zoomScale
@@ -337,6 +383,8 @@ class LowLatencyCanvasView(
     fun glSetLayerClipping(id: Int, clipping: Boolean) = nativeBridge.setLayerClipping(id, clipping)
     fun glSetLayerOpacity(id: Int, opacity: Float) = nativeBridge.setLayerOpacity(id, opacity)
     fun glSetLayerBlendMode(id: Int, mode: Int) = nativeBridge.setLayerBlendMode(id, mode)
+    fun glRenameLayer(id: Int, name: String) = nativeBridge.renameLayer(id, name)
+    fun glDuplicateLayer(id: Int) = nativeBridge.duplicateLayer(id)
 
     fun editDocument(block: () -> Unit) {
         val renderer = frontBufferedRenderer ?: return
@@ -346,6 +394,17 @@ class LowLatencyCanvasView(
             publishHistoryFromGlThread()
         }
         renderer.renderMultiBufferedLayer(emptyBatchList)
+    }
+
+    private fun consumeSample(screenX: Float, screenY: Float): Boolean {
+        if (!eyedropperArmed) return false
+        tmpPts[0] = screenX
+        tmpPts[1] = screenY
+        gestureController.screenToCanvasMatrix.mapPoints(tmpPts)
+        val argb = nativeBridge.sampleCanvas(tmpPts[0], tmpPts[1])
+        eyedropperArmed = false
+        mainHandler.post { onColorSampled?.invoke(argb) }
+        return true
     }
 
     private fun acquireSlot(strokeStart: Boolean): StrokeBatchSlot {
@@ -412,12 +471,14 @@ class LowLatencyCanvasView(
                 }
                 val toolType = event.getToolType(0)
                 if (isStylusTool(toolType)) {
+                    if (consumeSample(event.x, event.y)) return true
                     gestureController.cancelGesture()
                     fingerCandidate = false
                     stylusHovering = true
                     beginStylusStroke(event, 0, renderer)
                     return true
                 }
+                if (consumeSample(event.x, event.y)) return true
                 if (isStylusActive) {
                     return true
                 }

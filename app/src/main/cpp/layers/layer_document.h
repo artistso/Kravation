@@ -2,6 +2,7 @@
 
 #include "layers/undo_manager.h"
 #include "layers/vulkan_tile_pool.h"
+#include "storage/document_serializer.h"
 
 #include <vulkan/vulkan.h>
 
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 class VulkanContext;
@@ -65,6 +67,30 @@ public:
     bool redo(VulkanContext& vk);
     void forgetPixels();
 
+    bool bindProject(const std::string& directory);
+    bool needsRestore() const { return needsRestore_; }
+    void restorePending(VulkanContext& vk);
+    uint32_t boundCanvasWidth() const { return boundW_; }
+    uint32_t boundCanvasHeight() const { return boundH_; }
+    void flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes);
+    void retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes);
+    bool exportArtdoc(const std::string& zipPath);
+    bool exportPng(const std::string& pngPath);
+    std::string manifestJson() const;
+    std::vector<uint8_t> renderPreviewRgba(int edge) const;
+    bool sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const;
+    void setErasing(bool erasing) { eraseStrokes_ = erasing; }
+    bool erasing() const { return eraseStrokes_; }
+    void backgroundLinear(float out[4]) const {
+        out[0] = bgR_;
+        out[1] = bgG_;
+        out[2] = bgB_;
+        out[3] = bgA_;
+    }
+    bool setTitle(const std::string& title);
+    bool renameLayer(uint32_t id, const std::string& name);
+    uint32_t duplicateLayer(VulkanContext& vk, uint32_t id);
+
     int packHistory() const;
     uint32_t generation() const { return generation_; }
     int copyLayers(int* out, int capacityInts) const;
@@ -117,6 +143,12 @@ private:
     void beginGpu(VulkanContext& vk);
     void drainPrunes();
     void workerMain();
+    void waitForWorkerIdle();
+    void journalCommand(const StrokeUndoCommand& cmd, bool useAfter);
+    void touchDocumentMeta();
+    std::vector<LayerRecord> snapshotLayers() const;
+    void applyBackground(const std::string& hex);
+    void uploadDecodedTiles(VulkanContext& vk, const std::vector<std::pair<uint32_t, TileCoord>>& tiles);
     void enqueueReadback(ReadbackJob job);
     int submit(VulkanContext& vk, VkCommandBuffer cmd, int eglFenceFd, bool hasReadback, ReadbackJob job);
     SparseRasterLayer* selectedLayer();
@@ -147,6 +179,17 @@ private:
     VulkanContext* vk_ = nullptr;
     VulkanTilePool pool_;
     UndoRedoManager undo_;
+    DocumentSerializer store_;
+    uint32_t boundW_ = 0;
+    uint32_t boundH_ = 0;
+    uint32_t maxLayers_ = static_cast<uint32_t>(kMaxDocumentLayers);
+    float bgR_ = kPaperR;
+    float bgG_ = kPaperG;
+    float bgB_ = kPaperB;
+    float bgA_ = kPaperA;
+    bool needsRestore_ = false;
+    bool eraseStrokes_ = false;
+    bool workerBusy_ = false;
     std::vector<SparseRasterLayer> layers_;
     size_t selected_ = 0;
     uint32_t nextLayerId_ = 1;
@@ -194,6 +237,7 @@ private:
 
     std::mutex queueMu_;
     std::condition_variable queueCv_;
+    std::condition_variable idleCv_;
     std::mutex inflightMu_;
     std::condition_variable inflightCv_;
     std::vector<ReadbackJob> jobs_;

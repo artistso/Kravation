@@ -10,6 +10,7 @@ layout(push_constant) uniform CommitPush {
     ivec2 canvasSize;
     uint alphaLock;
     float opacity;
+    uint eraser;
 } uPush;
 
 void main() {
@@ -29,6 +30,12 @@ void main() {
     if (uPush.alphaLock != 0u) {
         strokePremul *= existing.a;
     }
-    vec4 outColor = strokePremul + existing * (1.0 - strokePremul.a);
+    vec4 outColor;
+    if (uPush.eraser != 0u) {
+        float keep = 1.0 - clamp(strokePremul.a, 0.0, 1.0);
+        outColor = existing * keep;
+    } else {
+        outColor = strokePremul + existing * (1.0 - strokePremul.a);
+    }
     imageStore(uTile, localPx, outColor);
 }

@@ -7,6 +7,7 @@
 #include <android/log.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <unistd.h>
@@ -51,8 +52,9 @@ struct CommitPush {
     int32_t canvasH;
     uint32_t alphaLock;
     float opacity;
+    uint32_t eraser;
 };
-static_assert(sizeof(CommitPush) == 24, "CommitPush must match stroke_commit.comp");
+static_assert(sizeof(CommitPush) == 28, "CommitPush must match stroke_commit.comp");
 
 struct CompositePush {
     uint32_t blobIndex;
@@ -159,6 +161,7 @@ void memoryBarrier(
 LayerDocument::LayerDocument() : undo_(32ull << 20) {
     budgets_ = budgetsFromAvailMem(0);
     layers_.emplace_back(nextLayerId_++);
+    layers_.back().name = "Layer 1";
     selected_ = 0;
 }
 
@@ -220,6 +223,7 @@ void LayerDocument::shutdown() {
     if (worker_.joinable()) {
         worker_.join();
     }
+    store_.close();
     jobs_.clear();
     prunes_.clear();
     if (vk_ == nullptr || vk_->device == VK_NULL_HANDLE) {
@@ -644,6 +648,11 @@ void LayerDocument::drainPrunes() {
     }
 }
 
+void LayerDocument::waitForWorkerIdle() {
+    std::unique_lock<std::mutex> lock(queueMu_);
+    idleCv_.wait(lock, [&] { return jobs_.empty() && !workerBusy_; });
+}
+
 void LayerDocument::workerMain() {
     while (true) {
         ReadbackJob job;
@@ -651,10 +660,13 @@ void LayerDocument::workerMain() {
             std::unique_lock<std::mutex> lock(queueMu_);
             queueCv_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
             if (jobs_.empty()) {
+                workerBusy_ = false;
+                idleCv_.notify_all();
                 return;
             }
             job = std::move(jobs_.front());
             jobs_.erase(jobs_.begin());
+            workerBusy_ = true;
         }
         if (job.fence != VK_NULL_HANDLE && vk_ != nullptr && vk_->device != VK_NULL_HANDLE) {
             vkWaitForFences(vk_->device, 1, &job.fence, VK_TRUE, UINT64_MAX);
@@ -692,8 +704,22 @@ void LayerDocument::workerMain() {
             copyDone_ = true;
         }
         inflightCv_.notify_all();
-        undo_.appendReadback(job.serial, std::move(deltas), job.markReady);
+        undo_.appendReadback(job.serial, std::move(deltas), false);
         undo_.compressCommand(job.serial);
+        if (job.markReady) {
+            StrokeUndoCommand compressed;
+            if (undo_.copyBySerial(job.serial, compressed)) {
+                journalCommand(compressed, true);
+            }
+            undo_.markReady(job.serial);
+        }
+        {
+            std::lock_guard<std::mutex> lock(queueMu_);
+            workerBusy_ = false;
+            if (jobs_.empty() || stopping_) {
+                idleCv_.notify_all();
+            }
+        }
         if (stopping_) {
             return;
         }
@@ -782,11 +808,11 @@ void LayerDocument::freeLayerTiles(SparseRasterLayer& layer) {
 }
 
 void LayerDocument::onCanvasResized(uint32_t width, uint32_t height) {
-    if (!gpuReady_) return;
+    if (!gpuReady_ || boundW_ != 0) return;
     if (width == canvasW_ && height == canvasH_) return;
     canvasW_ = width;
     canvasH_ = height;
-    forgetPixels();
+    invalidateFlattened();
 }
 
 void LayerDocument::invalidateFlattened() {
@@ -799,6 +825,10 @@ void LayerDocument::forgetPixels() {
         for (SparseRasterLayer& layer : layers_) layer.tiles.clear();
         undo_.clear();
         flattened_.clear();
+        if (store_.isOpen()) {
+            store_.clearTiles();
+            touchDocumentMeta();
+        }
         ++generation_;
         return;
     }
@@ -808,6 +838,10 @@ void LayerDocument::forgetPixels() {
     }
     undo_.clear();
     flattened_.clear();
+    if (store_.isOpen()) {
+        store_.clearTiles();
+        touchDocumentMeta();
+    }
     ++generation_;
 }
 
@@ -890,10 +924,10 @@ bool LayerDocument::recordComposite(
         if (useBindless_ && bindlessPipe_ != VK_NULL_HANDLE && blobIndex < kMaxBlobs) {
             GpuCompositeBlob& blob = blobs[blobIndex];
             std::memset(&blob, 0, sizeof(blob));
-            blob.background[0] = kPaperR;
-            blob.background[1] = kPaperG;
-            blob.background[2] = kPaperB;
-            blob.background[3] = kPaperA;
+            blob.background[0] = bgR_;
+            blob.background[1] = bgG_;
+            blob.background[2] = bgB_;
+            blob.background[3] = bgA_;
             std::vector<VkImageView> views;
             views.reserve(selected.size() * 2u + 1u);
             for (int index : selected) {
@@ -987,7 +1021,7 @@ bool LayerDocument::recordComposite(
             transition(cmd, scratch_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        scratchSrc, VK_ACCESS_TRANSFER_WRITE_BIT,
                        scratchStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkClearColorValue paper = {{kPaperR, kPaperG, kPaperB, kPaperA}};
+            VkClearColorValue paper = {{bgR_, bgG_, bgB_, bgA_}};
             VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(cmd, scratch_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &paper, 1, &range);
             scratch_.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1297,6 +1331,7 @@ int LayerDocument::commitStroke(
                 static_cast<int32_t>(canvasH_),
                 layer->alphaLock ? 1u : 0u,
                 opacity,
+                eraseStrokes_ ? 1u : 0u,
             };
             vkCmdPushConstants(cmd_, commitPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
             vkCmdDispatch(cmd_, 32, 32, 1);
@@ -1388,6 +1423,7 @@ bool LayerDocument::undo(VulkanContext& vk) {
     StrokeUndoCommand cmd;
     if (!undo_.copyBack(false, cmd)) return false;
     if (!applyCommand(vk, cmd, true)) return false;
+    journalCommand(cmd, false);
     undo_.commitUndoPop();
     return true;
 }
@@ -1400,6 +1436,7 @@ bool LayerDocument::redo(VulkanContext& vk) {
     StrokeUndoCommand cmd;
     if (!undo_.copyBack(true, cmd)) return false;
     if (!applyCommand(vk, cmd, false)) return false;
+    journalCommand(cmd, true);
     undo_.commitRedoPop();
     return true;
 }
@@ -1438,11 +1475,14 @@ int LayerDocument::copyLayers(int* out, int capacityInts) const {
 }
 
 uint32_t LayerDocument::addLayer() {
-    if (layers_.size() >= static_cast<size_t>(kMaxDocumentLayers)) return 0;
+    const size_t cap = std::min<size_t>(maxLayers_, static_cast<size_t>(kMaxDocumentLayers));
+    if (layers_.size() >= cap) return 0;
     const size_t insertAt = std::min(selected_ + 1, layers_.size());
     layers_.insert(layers_.begin() + static_cast<std::ptrdiff_t>(insertAt), SparseRasterLayer(nextLayerId_++));
+    layers_[insertAt].name = "Layer " + std::to_string(layers_[insertAt].layerId);
     selected_ = insertAt;
     invalidateFlattened();
+    touchDocumentMeta();
     return layers_[selected_].layerId;
 }
 
@@ -1455,7 +1495,11 @@ bool LayerDocument::deleteLayer(uint32_t id) {
     undo_.eraseLayer(id);
     layers_.erase(layers_.begin() + index);
     if (selected_ >= layers_.size()) selected_ = layers_.size() - 1;
+    if (store_.isOpen()) {
+        store_.removeLayer(id);
+    }
     invalidateFlattened();
+    touchDocumentMeta();
     return true;
 }
 
@@ -1476,6 +1520,7 @@ bool LayerDocument::moveLayer(uint32_t id, int hudDelta) {
     std::swap(layers_[static_cast<size_t>(storage)], layers_[static_cast<size_t>(neighbor)]);
     selected_ = static_cast<size_t>(layerStorageIndex(id));
     invalidateFlattened();
+    touchDocumentMeta();
     return true;
 }
 
@@ -1484,6 +1529,7 @@ bool LayerDocument::setVisible(uint32_t id, bool visible) {
     if (layer == nullptr) return false;
     layer->visible = visible;
     invalidateFlattened();
+    touchDocumentMeta();
     return true;
 }
 
@@ -1492,6 +1538,7 @@ bool LayerDocument::setAlphaLock(uint32_t id, bool locked) {
     if (layer == nullptr) return false;
     layer->alphaLock = locked;
     ++generation_;
+    touchDocumentMeta();
     return true;
 }
 
@@ -1500,6 +1547,7 @@ bool LayerDocument::setClipping(uint32_t id, bool clipping) {
     if (layer == nullptr) return false;
     layer->clippingMask = clipping;
     invalidateFlattened();
+    touchDocumentMeta();
     return true;
 }
 
@@ -1508,6 +1556,7 @@ bool LayerDocument::setOpacity(uint32_t id, float opacity) {
     if (layer == nullptr) return false;
     layer->opacity = std::clamp(opacity, 0.f, 1.f);
     invalidateFlattened();
+    touchDocumentMeta();
     return true;
 }
 
@@ -1517,5 +1566,330 @@ bool LayerDocument::setBlendMode(uint32_t id, uint32_t mode) {
     if (mode >= static_cast<uint32_t>(BlendMode::Count)) return false;
     layer->blendMode = static_cast<BlendMode>(mode);
     invalidateFlattened();
+    touchDocumentMeta();
     return true;
+}
+
+void LayerDocument::journalCommand(const StrokeUndoCommand& cmd, bool useAfter) {
+    if (!store_.isOpen()) return;
+    for (const CompressedTileDelta& delta : cmd.tileDeltas) {
+        const bool keep = useAfter ? delta.existsAfter : delta.existedBefore;
+        const std::vector<char>& lz4 = useAfter ? delta.afterLz4 : delta.beforeLz4;
+        const std::vector<uint8_t>& raw = useAfter ? delta.afterRaw : delta.beforeRaw;
+        if (!keep) {
+            store_.removeTile(cmd.targetLayerId, delta.coord.tx, delta.coord.ty);
+            continue;
+        }
+        if (!lz4.empty()) {
+            store_.putTileLz4(cmd.targetLayerId, delta.coord.tx, delta.coord.ty, lz4);
+            continue;
+        }
+        if (!raw.empty()) {
+            std::vector<char> compressed = UndoRedoManager::compressTileRaw(raw.data());
+            if (!compressed.empty()) {
+                store_.putTileLz4(cmd.targetLayerId, delta.coord.tx, delta.coord.ty, std::move(compressed));
+            }
+        }
+    }
+}
+
+void LayerDocument::touchDocumentMeta() {
+    if (!store_.isOpen()) return;
+    store_.setLayers(snapshotLayers());
+}
+
+std::vector<LayerRecord> LayerDocument::snapshotLayers() const {
+    std::vector<LayerRecord> records;
+    records.reserve(layers_.size());
+    for (const SparseRasterLayer& layer : layers_) {
+        LayerRecord record;
+        record.id = layer.layerId;
+        record.name = layer.name.empty() ? "Layer " + std::to_string(layer.layerId) : layer.name;
+        record.opacity = layer.opacity;
+        record.blendMode = layer.blendMode;
+        record.visible = layer.visible;
+        record.alphaLock = layer.alphaLock;
+        record.clippingMask = layer.clippingMask;
+        record.maskLayerId = layer.maskLayerId;
+        records.push_back(std::move(record));
+    }
+    return records;
+}
+
+void LayerDocument::applyBackground(const std::string& hexText) {
+    std::string hex = hexText;
+    if (!hex.empty() && hex[0] == '#') {
+        hex.erase(hex.begin());
+    }
+    auto paper = [&] {
+        bgR_ = kPaperR;
+        bgG_ = kPaperG;
+        bgB_ = kPaperB;
+        bgA_ = kPaperA;
+    };
+    if (hex == "F0EDEA" || hex.size() != 6) {
+        paper();
+        return;
+    }
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    float linear[3];
+    for (int channel = 0; channel < 3; ++channel) {
+        const int hi = nib(hex[static_cast<size_t>(channel * 2)]);
+        const int lo = nib(hex[static_cast<size_t>(channel * 2 + 1)]);
+        if (hi < 0 || lo < 0) {
+            paper();
+            return;
+        }
+        const float srgb = ((hi << 4) | lo) / 255.f;
+        linear[channel] = (srgb <= 0.04045f) ? (srgb / 12.92f) : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+    }
+    bgR_ = linear[0];
+    bgG_ = linear[1];
+    bgB_ = linear[2];
+    bgA_ = 1.f;
+}
+
+void LayerDocument::uploadDecodedTiles(VulkanContext& vk, const std::vector<std::pair<uint32_t, TileCoord>>& tiles) {
+    if (!gpuReady_ || tiles.empty() || stagingMapped_ == nullptr || cmd_ == VK_NULL_HANDLE) {
+        return;
+    }
+    constexpr size_t kBatch = 16;
+    for (size_t cursor = 0; cursor < tiles.size(); cursor += kBatch) {
+        const size_t end = std::min(tiles.size(), cursor + kBatch);
+        beginGpu(vk);
+        VkCommandBufferBeginInfo begin = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        if (vkBeginCommandBuffer(cmd_, &begin) != VK_SUCCESS) {
+            return;
+        }
+        size_t staging = 0;
+        for (size_t i = cursor; i < end; ++i) {
+            if (staging + TILE_BYTE_SIZE > static_cast<size_t>(kMaxSnapshots) * TILE_BYTE_SIZE) {
+                break;
+            }
+            std::vector<char> lz4;
+            const uint32_t layerId = tiles[i].first;
+            const TileCoord coord = tiles[i].second;
+            if (!store_.readTileLz4(layerId, coord.tx, coord.ty, lz4)) {
+                continue;
+            }
+            if (!UndoRedoManager::decompressTileRaw(lz4, stagingMapped_ + staging)) {
+                continue;
+            }
+            SparseRasterLayer* layer = findLayer(layerId);
+            if (layer == nullptr) {
+                continue;
+            }
+            TileHandle handle = layer->getOrCreateTile(coord, pool_, cmd_);
+            if (!handle.valid()) {
+                continue;
+            }
+            VkBufferImageCopy region = {};
+            region.bufferOffset = staging;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {TILE_SIZE, TILE_SIZE, 1};
+            vkCmdCopyBufferToImage(cmd_, stagingBuffer_, handle.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            staging += TILE_BYTE_SIZE;
+        }
+        if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+            return;
+        }
+        ReadbackJob unused;
+        submit(vk, cmd_, -1, false, unused);
+    }
+}
+
+bool LayerDocument::bindProject(const std::string& directory) {
+    if (!store_.open(directory)) {
+        return false;
+    }
+    const DocumentManifest manifest = store_.manifest();
+    if (manifest.width == 0 || manifest.height == 0) {
+        store_.close();
+        return false;
+    }
+    boundW_ = manifest.width;
+    boundH_ = manifest.height;
+    applyBackground(manifest.backgroundColor);
+    maxLayers_ = std::min(static_cast<uint32_t>(kMaxDocumentLayers), std::max(1u, manifest.maxLayers));
+    needsRestore_ = true;
+    return true;
+}
+
+void LayerDocument::restorePending(VulkanContext& vk) {
+    if (!needsRestore_ || !gpuReady_) {
+        return;
+    }
+    needsRestore_ = false;
+    beginGpu(vk);
+    for (SparseRasterLayer& layer : layers_) {
+        freeLayerTiles(layer);
+    }
+    undo_.clear();
+    const DocumentManifest manifest = store_.manifest();
+    canvasW_ = manifest.width;
+    canvasH_ = manifest.height;
+    boundW_ = manifest.width;
+    boundH_ = manifest.height;
+    applyBackground(manifest.backgroundColor);
+    layers_.clear();
+    nextLayerId_ = 1;
+    std::vector<std::pair<uint32_t, TileCoord>> pending;
+    for (const LayerRecord& rec : manifest.layers) {
+        if (layers_.size() >= maxLayers_) break;
+        SparseRasterLayer layer(rec.id);
+        layer.name = rec.name.empty() ? "Layer " + std::to_string(rec.id) : rec.name;
+        layer.opacity = rec.opacity;
+        layer.blendMode = rec.blendMode;
+        layer.visible = rec.visible;
+        layer.alphaLock = rec.alphaLock;
+        layer.clippingMask = rec.clippingMask;
+        layer.maskLayerId = rec.maskLayerId;
+        nextLayerId_ = std::max(nextLayerId_, rec.id + 1);
+        for (const TileCoord& coord : rec.activeTiles) {
+            pending.push_back({rec.id, coord});
+        }
+        layers_.push_back(std::move(layer));
+    }
+    if (layers_.empty()) {
+        layers_.emplace_back(nextLayerId_++);
+        layers_.back().name = "Layer 1";
+    }
+    selected_ = layers_.size() - 1;
+    uploadDecodedTiles(vk, pending);
+    flattened_.clear();
+    ++generation_;
+}
+
+void LayerDocument::flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes) {
+    waitForWorkerIdle();
+    if (thumbnail != nullptr && thumbnailBytes > 0) {
+        store_.setThumbnail(thumbnail, thumbnailBytes);
+    }
+    if (store_.isOpen()) {
+        store_.flush();
+    }
+}
+
+void LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes) {
+    flushPendingSaves(thumbnail, thumbnailBytes);
+    if (gpuReady_ && vk_ != nullptr) {
+        beginGpu(*vk_);
+        for (SparseRasterLayer& layer : layers_) {
+            freeLayerTiles(layer);
+        }
+    }
+    undo_.clear();
+    store_.close();
+    layers_.clear();
+    nextLayerId_ = 1;
+    layers_.emplace_back(nextLayerId_++);
+    layers_.back().name = "Layer 1";
+    selected_ = 0;
+    boundW_ = 0;
+    boundH_ = 0;
+    canvasW_ = 0;
+    canvasH_ = 0;
+    needsRestore_ = false;
+    maxLayers_ = static_cast<uint32_t>(kMaxDocumentLayers);
+    flattened_.clear();
+    ++generation_;
+}
+
+bool LayerDocument::exportArtdoc(const std::string& zipPath) {
+    if (!store_.isOpen()) return false;
+    waitForWorkerIdle();
+    return store_.exportZip(zipPath);
+}
+
+bool LayerDocument::exportPng(const std::string& pngPath) {
+    if (!store_.isOpen()) return false;
+    waitForWorkerIdle();
+    store_.flush();
+    return store_.exportPng(pngPath);
+}
+
+std::string LayerDocument::manifestJson() const {
+    if (!store_.isOpen()) return {};
+    return store_.manifestJson();
+}
+
+std::vector<uint8_t> LayerDocument::renderPreviewRgba(int edge) const {
+    if (!store_.isOpen()) return {};
+    return store_.renderRgba(edge);
+}
+
+bool LayerDocument::sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const {
+    if (!store_.isOpen()) return false;
+    return store_.sampleLinear(x, y, r, g, b, a);
+}
+
+bool LayerDocument::setTitle(const std::string& title) {
+    if (!store_.isOpen() || title.empty()) return false;
+    DocumentManifest meta = store_.manifest();
+    meta.title = title;
+    store_.setManifestMeta(meta);
+    return true;
+}
+
+bool LayerDocument::renameLayer(uint32_t id, const std::string& name) {
+    SparseRasterLayer* layer = findLayer(id);
+    if (layer == nullptr || name.empty()) return false;
+    layer->name = name;
+    ++generation_;
+    touchDocumentMeta();
+    return true;
+}
+
+uint32_t LayerDocument::duplicateLayer(VulkanContext& vk, uint32_t id) {
+    const size_t cap = std::min<size_t>(maxLayers_, static_cast<size_t>(kMaxDocumentLayers));
+    if (!gpuReady_ || layers_.size() >= cap) return 0;
+    const int index = layerStorageIndex(id);
+    if (index < 0) return 0;
+    const SparseRasterLayer& source = layers_[static_cast<size_t>(index)];
+    const std::string copiedName = source.name.empty() ? "Layer" : source.name;
+    const float opacity = source.opacity;
+    const BlendMode blend = source.blendMode;
+    const bool visible = source.visible;
+    const bool alphaLock = source.alphaLock;
+    const bool clipping = source.clippingMask;
+    const uint32_t mask = source.maskLayerId;
+    std::vector<TileCoord> coords;
+    coords.reserve(source.tiles.size());
+    for (const auto& entry : source.tiles) {
+        coords.push_back(entry.first);
+    }
+    waitForWorkerIdle();
+    if (store_.isOpen()) {
+        store_.flush();
+    }
+    const size_t insertAt = std::min(static_cast<size_t>(index) + 1, layers_.size());
+    layers_.insert(layers_.begin() + static_cast<std::ptrdiff_t>(insertAt), SparseRasterLayer(nextLayerId_++));
+    SparseRasterLayer& dest = layers_[insertAt];
+    dest.name = copiedName + " copy";
+    dest.opacity = opacity;
+    dest.blendMode = blend;
+    dest.visible = visible;
+    dest.alphaLock = alphaLock;
+    dest.clippingMask = clipping;
+    dest.maskLayerId = mask;
+    selected_ = insertAt;
+    std::vector<std::pair<uint32_t, TileCoord>> pending;
+    for (const TileCoord& coord : coords) {
+        std::vector<char> lz4;
+        if (!store_.readTileLz4(id, coord.tx, coord.ty, lz4)) continue;
+        store_.putTileLz4(dest.layerId, coord.tx, coord.ty, lz4);
+        pending.push_back({dest.layerId, coord});
+    }
+    uploadDecodedTiles(vk, pending);
+    invalidateFlattened();
+    touchDocumentMeta();
+    return dest.layerId;
 }

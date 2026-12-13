@@ -197,6 +197,71 @@ inline PixelAabb paddedStampAabb(const StampAabbInput* stamps, size_t count) {
     return aabb;
 }
 
+inline const char* blendModeName(BlendMode mode) {
+    switch (mode) {
+        case BlendMode::Normal: return "Normal";
+        case BlendMode::Multiply: return "Multiply";
+        case BlendMode::Screen: return "Screen";
+        case BlendMode::Overlay: return "Overlay";
+        case BlendMode::ColorDodge: return "Color Dodge";
+        case BlendMode::ColorBurn: return "Color Burn";
+        case BlendMode::LinearBurn: return "Linear Burn";
+        case BlendMode::Add: return "Add";
+        case BlendMode::SoftLight: return "Soft Light";
+        case BlendMode::Count: return "Normal";
+    }
+    return "Normal";
+}
+
+inline BlendMode blendModeFromName(const char* name) {
+    if (name == nullptr) {
+        return BlendMode::Normal;
+    }
+    for (uint32_t i = 0; i < static_cast<uint32_t>(BlendMode::Count); ++i) {
+        const auto mode = static_cast<BlendMode>(i);
+        if (std::strcmp(blendModeName(mode), name) == 0) {
+            return mode;
+        }
+    }
+    return BlendMode::Normal;
+}
+
+// Round-to-nearest-even binary16. Used when an imported image becomes a tile.
+inline uint16_t floatToHalf(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = bits & 0x7fffffu;
+    if ((bits & 0x7fffffffu) == 0u) {
+        return static_cast<uint16_t>(sign);
+    }
+    if (exp <= 0) {
+        if (exp < -10) {
+            return static_cast<uint16_t>(sign);
+        }
+        mant |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(1 - exp);
+        uint32_t halfMant = mant >> (shift + 13);
+        const uint32_t roundBit = (mant >> (shift + 12)) & 1u;
+        const uint32_t sticky = mant & ((1u << (shift + 12)) - 1u);
+        if (roundBit != 0u && (sticky != 0u || (halfMant & 1u) != 0u)) {
+            ++halfMant;
+        }
+        return static_cast<uint16_t>(sign | halfMant);
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7c00u);
+    }
+    uint16_t half = static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    const uint32_t roundBit = (mant >> 12) & 1u;
+    const uint32_t sticky = mant & 0xfffu;
+    if (roundBit != 0u && (sticky != 0u || (half & 1u) != 0u)) {
+        ++half;
+    }
+    return half;
+}
+
 inline float halfToFloat(uint16_t h) {
     uint32_t sign = static_cast<uint32_t>(h >> 15) & 1u;
     uint32_t exp = static_cast<uint32_t>(h >> 10) & 0x1fu;

@@ -5,6 +5,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 
 struct TileHandle {
@@ -24,6 +25,7 @@ class VulkanTilePool;
 class SparseRasterLayer {
 public:
     uint32_t layerId = 0;
+    std::string name;
     float opacity = 1.0f;
     BlendMode blendMode = BlendMode::Normal;
     bool visible = true;
