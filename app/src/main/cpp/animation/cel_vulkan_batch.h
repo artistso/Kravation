@@ -20,6 +20,8 @@ public:
     std::size_t size() const { return count_; }
     const Tile* tiles() const { return tiles_.data(); }
     void reset() noexcept;
+    // Transfers ownership only. Neither set is destroyed or synchronized.
+    void swap(CelVulkanImageSet& other) noexcept;
 private:
     friend class CelVulkanUploadBatch;
     VkDevice device_ = VK_NULL_HANDLE;

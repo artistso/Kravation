@@ -1,11 +1,17 @@
 #include "animation/cel_vulkan_upload.h"
 #include "animation/cel_vulkan_batch.h"
+#include "animation/cel_vulkan_sink.h"
+#include "animation/cel_workspace_session.h"
 #include "layers/tile_types.h"
 #include <vulkan/vulkan.h>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace animation;
@@ -55,6 +61,102 @@ static Image makeImage(VkPhysicalDevice physical, VkDevice device) {
     assert(vkBindImageMemory(device, image.image, image.memory, 0) == VK_SUCCESS);
     return image;
 }
+// This publisher simulates renderer ownership and explicit retirement. It does
+// not draw or represent the Android renderer's threading/interop behavior.
+struct TestPublisher final : CelVulkanPublisher {
+    CelVulkanImageSet visible, retired;
+    CelUploadInfo info{};
+    bool reject = false;
+    bool install(const CelUploadInfo& next, CelVulkanImageSet& ready) noexcept override {
+        if (reject || !retired.vacant()) return false;
+        retired.swap(visible); visible.swap(ready); info = next;
+        return true;
+    }
+};
+static std::vector<std::uint8_t> encodeTile(const std::uint8_t* bytes) {
+    std::vector<std::uint8_t> encoded(LZ4_compressBound(TILE_BYTE_SIZE));
+    const int n = LZ4_compress_default(reinterpret_cast<const char*>(bytes), reinterpret_cast<char*>(encoded.data()),
+        static_cast<int>(TILE_BYTE_SIZE), static_cast<int>(encoded.size()));
+    assert(n > 0); encoded.resize(static_cast<std::size_t>(n)); return encoded;
+}
+static void verifyImage(VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
+                        VkImage image, const std::uint8_t* expected) {
+    Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, TILE_BYTE_SIZE);
+    VkCommandBufferAllocateInfo alloc{}; alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc.commandPool = pool; alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; alloc.commandBufferCount = 1;
+    VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &alloc, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {256, 256, 1};
+    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &copy);
+    VkBufferMemoryBarrier barrier{}; barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = output.buffer; barrier.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
+    VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
+    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    assert(std::memcmp(output.mapped, expected, TILE_BYTE_SIZE) == 0);
+    vkDestroyFence(device, fence, nullptr);
+    vkUnmapMemory(device, output.memory); vkDestroyBuffer(device, output.buffer, nullptr); vkFreeMemory(device, output.memory, nullptr);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+}
+static void testStorageToGpu(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
+    VkQueue queue, VkCommandPool pool, const std::uint8_t* raw) {
+    char temp[] = "/tmp/kravation-storage-vulkan-XXXXXX"; assert(mkdtemp(temp));
+    std::filesystem::path root(temp);
+    ProjectIndex index; index.width = 256; index.height = 256; index.settings = {4, 24, 1};
+    index.tracks = {{1, "Ink", {}}};
+    assert(commitCelProject(root, index) == CommitResult::Committed);
+    auto first = encodeTile(raw), second = encodeTile(raw + TILE_BYTE_SIZE);
+    auto editor = CelEditSession::open(root);
+    assert(editor && editor->createCel(10) && editor->createCel(11));
+    assert(editor->setTile(10, 0, 0, 1, first) && editor->setTile(11, 0, 0, 2, second));
+    assert(editor->setExposure(1, 0, 1, 10) && editor->setExposure(1, 1, 1, 11));
+    assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+    auto workspace = CelWorkspaceSession::open(root, 1, 0); assert(workspace);
+    TestPublisher publisher; std::mutex queueMutex; std::atomic_bool cancelled{false};
+    auto change = [&](Frame frame, VkDeviceSize budget) {
+        SwitchResult result = SwitchResult::Closed;
+        std::thread worker([&] {
+            CelVulkanTileSink sink(physical, device, family, queue, queueMutex, budget, publisher, &cancelled);
+            result = workspace->switchWithPreparedTiles(1, frame, sink);
+        });
+        worker.join(); return result;
+    };
+    constexpr VkDeviceSize budget = 64u * 1024u * 1024u;
+    assert(change(0, budget) == SwitchResult::Switched && publisher.info.cel == 10 && publisher.visible.size() == 1);
+    verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, raw);
+    assert(change(1, 0) == SwitchResult::RendererFailed && workspace->frame() == 0 && publisher.info.cel == 10);
+    cancelled = true;
+    assert(change(1, budget) == SwitchResult::RendererFailed && workspace->frame() == 0 && publisher.info.cel == 10);
+    cancelled = false;
+    assert(workspace->setTile(0, 0, 3, second));
+    publisher.reject = true;
+    assert(change(1, budget) == SwitchResult::RendererFailed);
+    assert(workspace->frame() == 0 && !workspace->dirty() && publisher.info.cel == 10);
+    auto saved = CelEditSession::open(root); std::vector<std::uint8_t> disk;
+    assert(saved && saved->readTile(10, 0, 0, disk) && disk == second); saved.reset();
+    verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, raw);
+    publisher.reject = false;
+    assert(change(1, budget) == SwitchResult::Switched && publisher.info.cel == 11 && workspace->frame() == 1);
+    assert(!publisher.retired.vacant()); publisher.retired.reset(); // earlier readback has completed
+    verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, raw + TILE_BYTE_SIZE);
+    { std::ofstream file(root / "animation/blobs/3.lz4", std::ios::binary | std::ios::trunc); file << "bad"; }
+    assert(change(0, budget) == SwitchResult::InvalidTarget && workspace->frame() == 1 && publisher.info.cel == 11);
+    std::filesystem::remove(root / "animation/blobs/3.lz4"); assert(putCelBlob(root, 3, second));
+    assert(change(0, budget) == SwitchResult::Switched && publisher.info.cel == 10);
+    publisher.retired.reset();
+    verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, raw + TILE_BYTE_SIZE);
+    assert(change(2, budget) == SwitchResult::Switched && publisher.info.cel == kBlankCel && publisher.visible.size() == 0);
+    publisher.retired.reset(); publisher.visible.reset(); workspace.reset();
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     const char* layer = "VK_LAYER_KHRONOS_validation";
     const char* extension = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
@@ -181,6 +283,7 @@ int main() {
         assert(pending.initialize(physical, device, family, 256, 256, 1, 64u * 1024u * 1024u) == VK_SUCCESS);
         assert(pending.stage(0, 0, src, TILE_BYTE_SIZE) && pending.submit(queue) == VK_SUCCESS);
     }
+    testStorageToGpu(physical, device, family, queue, pool, src);
     vkDestroyFence(device, fence, nullptr); vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyImage(device, a.image, nullptr); vkFreeMemory(device, a.memory, nullptr);
     vkDestroyImage(device, b.image, nullptr); vkFreeMemory(device, b.memory, nullptr);

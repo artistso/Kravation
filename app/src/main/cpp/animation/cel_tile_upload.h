@@ -8,8 +8,7 @@
 
 namespace animation {
 
-// Contract for a future renderer adapter, NOT a Vulkan implementation. The
-// current caller is synchronous and runs off the input/render thread. The sink
+// Transactional cel handoff contract. The current caller is synchronous and runs off the input/render thread. The sink
 // must not expose a partially prepared cel. begin/stage/publish may fail, and
 // abort must release only private staging resources, never the visible cel.
 // A false publish must leave the visible cel unchanged. Implementations must

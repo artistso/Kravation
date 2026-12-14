@@ -2,6 +2,7 @@
 #include "layers/tile_types.h"
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace animation {
 namespace {
@@ -30,6 +31,14 @@ void CelVulkanImageSet::reset() noexcept {
         if (memory_ != VK_NULL_HANDLE) vkFreeMemory(device_, memory_, nullptr);
     }
     device_ = VK_NULL_HANDLE; memory_ = VK_NULL_HANDLE; count_ = 0; tiles_ = {};
+}
+
+void CelVulkanImageSet::swap(CelVulkanImageSet& other) noexcept {
+    using std::swap;
+    swap(device_, other.device_);
+    swap(memory_, other.memory_);
+    swap(count_, other.count_);
+    swap(tiles_, other.tiles_);
 }
 
 CelVulkanUploadBatch::~CelVulkanUploadBatch() {

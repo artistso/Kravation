@@ -157,7 +157,7 @@ for user artwork yet.
 ## Experimental tile handoff contract
 
 `animation/cel_tile_upload.h` and `switchWithPreparedTiles` define a
-**simulated**, synchronous native contract for a future renderer. On a
+synchronous native contract for a future renderer. On a
 single-writer worker, the controller resolves one destination cel, checks each
 compressed blob and decodes one 256×256 premultiplied-linear RGBA16F tile at a
 time into a private sink. It stages all tiles before saving a dirty source and
@@ -168,8 +168,9 @@ empty cel publishes an empty tile set. The temporary limit is 64 tiles per
 prepared cel, in addition to whatever memory the sink needs; this is not a
 long-term project or canvas limit.
 
-The included host tests use a fake transactional renderer, **not Vulkan**. A
-real adapter must ensure false publication cannot change the visible cel, keep
+The host contract tests use a fake transactional renderer. An experimental
+Vulkan sink now uses the separate upload batch (below), but the app has no
+publisher implementation. A real app adapter must ensure false publication cannot change the visible cel, keep
 old and private tiles alive until GPU fences permit release, marshal GPU work to
 the proper thread, handle cancellation and lifecycle, bound VRAM and staging,
 and coordinate writer/export/gallery access. It must not synchronously execute
@@ -220,6 +221,30 @@ Android device/lifecycle tests. Device loss is reported but not recovered. If
 an unexpected fence-wait failure prevents proving safety, destruction leaks the
 resources instead of freeing them while potentially in use. No independent-cel
 drawing or switching is exposed in the app.
+
+## Experimental storage-to-Vulkan bridge
+
+`animation/cel_vulkan_sink.h` connects the offline cel workspace to the Vulkan
+batch. On a worker it verifies and decodes each stored tile, stages a private GPU
+batch, saves the outgoing cel when required, submits under a shared queue mutex,
+waits for the upload fence, and asks a caller-provided publisher to install the
+completed image set. Failure or cancellation before installation preserves the
+workspace selection; a save may already have succeeded if publication fails.
+Cancellation is best effort and cannot interrupt an in-progress save or a GPU
+submission; cleanup may wait for the GPU. CI exercises a complete experimental
+storage-to-software-Vulkan path with a simulated publisher, byte-level GPU
+readback, blank cels, corrupt storage, failed publication, cancellation and
+save/reopen. Mock tests exercise allocation/fence and retirement ownership.
+
+The publisher is a **trusted, unimplemented app boundary**: it must marshal to
+the render owner, atomically transfer ownership, preserve old images until all
+GPU readers finish, and make no changes on refusal. All submitters on the queue
+must share the same mutex; the existing app renderer does not yet do that. The
+bridge performs synchronous file I/O and waits, so never run it on the touch or
+render threads. The experimental store still needs single-writer coordination,
+ID allocation, undo and recovery. There are no image views, compositor, stroke
+readback integration, JNI, Android GPU/lifecycle tests, or independent-cel UI.
+Do not use this path for user artwork yet.
 
 ## Archive compatibility and safety
 

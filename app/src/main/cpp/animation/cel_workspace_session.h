@@ -96,7 +96,7 @@ public:
     // at a time, and never expose partial results. Pending edits are saved after
     // staging succeeds but before publish. If publication fails, selection and
     // the previously displayed cel remain unchanged (the save may have worked).
-    // This is a synchronous experimental adapter contract, not GPU wiring.
+    // This is synchronous experimental code, not app/canvas integration.
     SwitchResult switchWithPreparedTiles(TrackId track, Frame frame, CelTileUploadSink& sink) {
         if (!editor_->usable()) return SwitchResult::Closed;
         ResolvedCel cel;

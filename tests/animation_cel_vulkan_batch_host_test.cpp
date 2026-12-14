@@ -1,4 +1,5 @@
 #include "animation/cel_vulkan_batch.h"
+#include "animation/cel_vulkan_sink.h"
 #include "layers/tile_types.h"
 #include <cassert>
 #include <cstdint>
@@ -78,6 +79,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t, const VkFence
     ++waits; if (timeout == 0 && pending) return VK_TIMEOUT; pending = false; return VK_SUCCESS;
 }
 }
+struct MockPublisher final : CelVulkanPublisher {
+    CelVulkanImageSet visible, retired;
+    CelUploadInfo current{};
+    bool reject = false, doNotConsume = false;
+    bool install(const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept override {
+        if (reject || !retired.vacant()) return false;
+        if (doNotConsume) return true; // intentionally violate contract to test fail-closed check
+        retired.swap(visible); visible.swap(ready); current = info;
+        return true;
+    }
+};
+
 static void clean() { assert(!pending && images == 0 && buffers == 0 && pools == 0 && fences == 0 && allocations.empty()); }
 int main() {
     auto physical = id<VkPhysicalDevice>(1); auto device = id<VkDevice>(2); auto queue = id<VkQueue>(3);
@@ -114,5 +127,47 @@ int main() {
         assert(batch.stage(0, 0, raw.data(), raw.size()) && batch.submit(queue) == VK_SUCCESS);
     }
     assert(waits == beforeWait + 1); clean();
+    {
+        MockPublisher publisher;
+        std::mutex queueMutex;
+        std::atomic_bool cancelled{false};
+        CelUploadInfo info{1, 0, 10, 256, 256, 1};
+        {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publisher, &cancelled);
+            assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish());
+            assert(!sink.begin(info));
+        }
+        assert(publisher.current.cel == 10 && !publisher.visible.vacant() && images == 1);
+        publisher.reject = true; info.frame = 1; info.cel = 11;
+        {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publisher);
+            assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && !sink.publish());
+            sink.abort();
+        }
+        assert(publisher.current.cel == 10 && images == 1 && publisher.retired.vacant());
+        publisher.reject = false; publisher.doNotConsume = true;
+        {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publisher);
+            assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && !sink.publish());
+        }
+        assert(publisher.current.cel == 10 && images == 1);
+        publisher.doNotConsume = false;
+        {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publisher, &cancelled);
+            assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()));
+            cancelled = true;
+            assert(!sink.publish()); sink.abort();
+        }
+        assert(publisher.current.cel == 10 && images == 1);
+        cancelled = false;
+        {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publisher);
+            assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish());
+        }
+        assert(publisher.current.cel == 11 && images == 2 && !publisher.retired.vacant());
+        // In a real renderer, this reset is permitted only after old readers finish.
+        publisher.retired.reset(); publisher.visible.reset();
+    }
+    clean();
     std::cout << "animation Vulkan batch failure/lifetime tests passed\n";
 }
