@@ -13,8 +13,8 @@ android {
         applicationId = "com.artistso.kravation"
         minSdk = 29 // Required for native AHardwareBuffer & Vulkan 1.1+ external memory
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.8.7-cel-tile-handoff"
+        versionCode = 28
+        versionName = "0.8.8-cel-vulkan-upload"
 
         ndk {
             // Target modern ARM64 Android tablets (Galaxy Tab S, Pixel Tablet, OnePlus Pad)

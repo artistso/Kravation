@@ -177,6 +177,26 @@ file I/O or decompression on touch/render threads or move full frames through
 JNI. The sink's `stage` data is borrowed only during the call. No production
 renderer, app UI, cel drawing or switching is connected to this contract.
 
+## Experimental Vulkan cel upload commands
+
+`animation/cel_vulkan_upload.cpp` records actual Vulkan commands to transition
+fresh private RGBA16F tile images, copy full sparse tiles from a staging buffer,
+and transition them to `GENERAL` for shader/transfer use. It validates all
+coordinates, offsets, image handles and bounds before recording any commands;
+an empty cel requires no copies. Source tiles may share a staging offset. It is
+limited to 64 tiles per call. Host tests inspect command order and rejected
+inputs; CI also runs an upload/readback test on Mesa's software Vulkan driver
+with the Khronos validation layer. Software Vulkan is not an Android GPU test.
+
+This is **only a command recorder**: it does not allocate images, submit or wait
+on a GPU queue, handle GLES/Vulkan fences, publish the new cel, or draw to the
+canvas. The caller must synchronize host writes and noncoherent memory, provide
+fresh private transfer-destination images, maintain resources until fences
+signal and serialize queue/command access. The safe renderer adapter, batching,
+error/device-loss recovery and app integration remain unfinished. The function
+is compiled for Android but not used by the app; no independent-cel drawing or
+switching is exposed. Existing painting and the layer flipbook are unchanged.
+
 ## Archive compatibility and safety
 
 A v1 archive contains the painting manifest, recognized painting tiles, optional
