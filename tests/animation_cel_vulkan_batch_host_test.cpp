@@ -339,11 +339,26 @@ int main() {
         auto reopened = CelWorkspaceSession::open(root, 1, 0); std::vector<std::uint8_t> bytes;
         assert(reopened && reopened->readTile(1, 0, bytes) && bytes.empty()); reopened.reset();
         assert(workspace->registerGpuWrite(coords, 1, write) && workspace->finishGpuWrite(write, true));
-        auto tile = sources[1]; tile.blob = 102; waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
-        assert(stageCelVulkanDirtyTiles(*workspace, physical, device, 0, queue, queueMutex, &tile, 1, 8 * TILE_BYTE_SIZE)
+        CelVulkanPublication publication;
+        CelUploadInfo info{1, 1, 10, 512, 256, 1}; // wrong frame
+        auto install = [&] {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publication);
+            return sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish();
+        };
+        assert(install());
+        CelPublishedStageTile tile{coords[0], 102};
+        assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, 0, queue, queueMutex, &tile, 1, 8 * TILE_BYTE_SIZE)
+            == CelVulkanStageResult::NotReady);
+        assert(!publication.unsafe() && workspace->gpuDirty());
+        info.frame = 0; assert(install() && publication.collectCompleted(0));
+        waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
+        assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, 0, queue, queueMutex, &tile, 1, 8 * TILE_BYTE_SIZE)
             == CelVulkanStageResult::GpuUncertain);
+        assert(publication.unsafe());
         assert(workspace->gpuUncertain() && workspace->gpuDirty() && workspace->readbackPending());
         assert(workspace->save() == GpuSaveResult::GpuUncertain);
+        // The mock batch destructor's second wait completed the only submission.
+        publication.recoverAfterQueueIdle(); publication.shutdownAfterQueueIdle();
         workspace.reset(); std::filesystem::remove_all(root);
     }
     clean();

@@ -37,6 +37,10 @@ public:
         const CelVulkanImageSet* images() noexcept;
         CelUploadInfo info() const noexcept;
         bool submitted(std::uint64_t serial) noexcept;
+        // Caller certifies ALL commands using this borrow have completed on the
+        // GPU, including failed operations; no future use of the pointers exists.
+        // The lock must have remained held throughout. Not a fence or a wait.
+        bool completedSynchronously() noexcept;
         void discard() noexcept;
     private:
         friend class CelVulkanPublication;

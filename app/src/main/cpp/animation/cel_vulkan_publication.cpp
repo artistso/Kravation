@@ -29,6 +29,11 @@ bool CelVulkanPublication::Use::submitted(std::uint64_t serial) noexcept {
     if (!exposed_ || settled_ || !serial || serial <= owner_.lastSubmitted_ || serial <= owner_.completed_) return false;
     owner_.activeLastUse_ = serial; owner_.lastSubmitted_ = serial; settled_ = true; return true;
 }
+bool CelVulkanPublication::Use::completedSynchronously() noexcept {
+    if (!exposed_ || settled_) return false;
+    settled_ = true;
+    return true;
+}
 void CelVulkanPublication::Use::discard() noexcept { if (!settled_) settled_ = true; }
 
 bool CelVulkanPublication::install(const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept {

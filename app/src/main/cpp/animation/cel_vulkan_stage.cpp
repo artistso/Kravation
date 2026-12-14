@@ -57,4 +57,34 @@ CelVulkanStageResult stageCelVulkanDirtyTiles(CelGpuWorkspace& workspace,
     if (!workspace.completeReadback(snapshot, updates)) return cancel(CelVulkanStageResult::StagingFailure);
     return CelVulkanStageResult::Staged;
 }
+CelVulkanStageResult stagePublishedCelDirtyTiles(CelGpuWorkspace& workspace,
+    CelVulkanPublication& publication, VkPhysicalDevice physical, VkDevice device,
+    std::uint32_t family, VkQueue queue, std::mutex& queueMutex,
+    const CelPublishedStageTile* tiles, std::size_t count, VkDeviceSize budget) {
+    if (!tiles || !count || count > CelGpuWorkspace::kMaxDirtyTiles) return CelVulkanStageResult::InvalidSources;
+    auto use = publication.lockForRecording();
+    const CelUploadInfo info = use.info();
+    ResolvedCel active;
+    if (!workspace.usable() || !workspace.activeCel(active) || !active.id ||
+        info.track != workspace.track() || info.frame != workspace.frame() || info.cel != active.id ||
+        info.width != workspace.width() || info.height != workspace.height()) return CelVulkanStageResult::NotReady;
+    const auto* images = use.images();
+    if (!images) return CelVulkanStageResult::NotReady;
+    if (!images->belongsToDevice(device)) { use.discard(); return CelVulkanStageResult::NotReady; }
+    std::array<CelVulkanStageSource, CelGpuWorkspace::kMaxDirtyTiles> sources{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto* tile = images->find(tiles[i].coord.x, tiles[i].coord.y);
+        if ((tile == nullptr) != (tiles[i].blob == 0)) {
+            use.discard(); return CelVulkanStageResult::InvalidSources;
+        }
+        sources[i] = {tiles[i].coord, tile ? tile->image : VK_NULL_HANDLE, tiles[i].blob};
+    }
+    const auto result = stageCelVulkanDirtyTiles(workspace, physical, device, family, queue, queueMutex,
+                                                  sources.data(), count, budget);
+    // All non-uncertain paths either submitted nothing or observed the fence
+    // before staging. On uncertainty leave the borrow unresolved: publication
+    // will fail closed and retain its image set.
+    if (result != CelVulkanStageResult::GpuUncertain) use.completedSynchronously();
+    return result;
+}
 } // namespace animation

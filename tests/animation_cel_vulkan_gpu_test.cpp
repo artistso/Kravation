@@ -479,23 +479,31 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
         if (expected[i + 7]) { expected[i + 1] = 0x35; expected[i + 7] = 0x35; }
     }
     std::mutex queueMutex;
-    CelVulkanStageSource stageSource{{0, 0}, cel.find(0, 0)->image, 123};
+    CelVulkanPublication publication;
+    assert(publication.install({1, 0, 10, 256, 256, 1}, cel));
+    CelPublishedStageTile stageSource{{0, 0}, 123};
     auto invalidSource = stageSource; invalidSource.coord.x = 1;
-    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &invalidSource, 1, budget)
+    assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &invalidSource, 1, budget)
         == CelVulkanStageResult::InvalidSources);
-    assert(work->gpuDirty() && !work->readbackPending());
-    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &stageSource, 1, 0)
+    auto badErase = stageSource; badErase.blob = 0;
+    assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &badErase, 1, budget)
+        == CelVulkanStageResult::InvalidSources);
+    assert(stagePublishedCelDirtyTiles(*work, publication, physical, VK_NULL_HANDLE, family, queue, queueMutex, &stageSource, 1, budget)
+        == CelVulkanStageResult::NotReady);
+    assert(work->gpuDirty() && !work->readbackPending() && !publication.unsafe());
+    assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &stageSource, 1, 0)
         == CelVulkanStageResult::ResourceFailure);
     assert(work->gpuDirty() && !work->readbackPending());
     // A disk ID collision leaves the GPU data dirty so a fresh ID can retry.
     assert(putCelBlob(root, 123, encodeTile(blank.data())));
-    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
+    assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
         == CelVulkanStageResult::StagingFailure);
-    assert(work->gpuDirty() && !work->readbackPending());
+    assert(work->gpuDirty() && !work->readbackPending() && !publication.unsafe());
     stageSource.blob = 124;
-    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
+    assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
         == CelVulkanStageResult::Staged);
     assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
+    publication.shutdownAfterQueueIdle();
     work.reset(); cel.reset(); strokeImage.reset();
     auto reopened = CelWorkspaceSession::open(root, 1, 0); assert(reopened);
     TestPublisher publisher; std::mutex mutex;

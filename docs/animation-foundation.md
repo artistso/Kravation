@@ -337,6 +337,28 @@ the GPU save gate, and mock tests cover initialization failures and fence
 results. It is not connected to the Android renderer and is not a production
 artwork-save path.
 
+## Published-cel readback bridge (experimental)
+
+`stagePublishedCelDirtyTiles` resolves dirty tile images from a locked
+`CelVulkanPublication`, rather than trusting raw image handles supplied by the
+caller. It checks the selected track, frame, cel ID, dimensions and Vulkan device,
+rejects missing tiles or erasures that conflict with a present tile, and retains
+the published set until synchronous readback and staging finish. A failed or
+uncertain GPU completion leaves the publication unsafe and the workspace frozen;
+the caller must retain the device and image owners. Successful staging still
+requires a separate durable save. Blob IDs and the full dirty-coordinate set
+remain caller-supplied and are validated by the underlying workspace gate.
+
+The synchronous worker holds the publication lock through GPU waits and disk
+staging. That can block any renderer sharing the lock, so it is not a suitable
+live-canvas implementation yet. The fixed-size published image set also does not
+allocate new paint tiles or remove existing ones. The caller must independently
+freeze/serialize all writers, order all GPU work, manage queue/device/GLES
+lifetimes and prevent unregistered writes; no Android renderer uses this bridge.
+Software Vulkan exercises an offscreen production-shader stroke through the
+publication, readback, save and reopen. Host mocks cover wrong selection, failure
+and retention; neither verifies real Android driver or lifecycle behavior.
+
 ## Experimental fenced GPU-to-cel staging bridge
 
 `stageCelVulkanDirtyTiles` joins the workspace dirty gate and the owned Vulkan

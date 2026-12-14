@@ -21,6 +21,7 @@ public:
     CelVulkanImageSet(const CelVulkanImageSet&) = delete;
     CelVulkanImageSet& operator=(const CelVulkanImageSet&) = delete;
     bool vacant() const { return device_ == VK_NULL_HANDLE; }
+    bool belongsToDevice(VkDevice device) const { return device != VK_NULL_HANDLE && device_ == device; }
     std::size_t size() const { return count_; }
     const Tile* tiles() const { return tiles_.data(); }
     // Borrowed only: do not free through the painting tile pool. The owner and
