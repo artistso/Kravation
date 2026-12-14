@@ -1,6 +1,7 @@
 #include "animation/cel_vulkan_publication.h"
 #include <algorithm>
 #include <new>
+#include <limits>
 
 namespace animation {
 CelVulkanPublication::CelVulkanPublication() noexcept
@@ -48,9 +49,24 @@ std::unique_ptr<CelVulkanPublication::Pin> CelVulkanPublication::pinForSynchrono
     return pin;
 }
 
+bool CelVulkanPublication::snapshot(Snapshot& out) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_ || unsafe_ || !active_) return false;
+    out = {this, generation_, info_, !active_->vacant()};
+    return true;
+}
 bool CelVulkanPublication::install(const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (closed_ || unsafe_ || pins_ || !active_ || ready.vacant() || !info.track || info.frame < 0 ||
+    return installLocked(info, ready);
+}
+bool CelVulkanPublication::installIfUnchanged(const Snapshot& expected, const CelUploadInfo& info,
+                                              CelVulkanImageSet& ready) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (expected.owner != this || expected.generation != generation_) return false;
+    return installLocked(info, ready);
+}
+bool CelVulkanPublication::installLocked(const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept {
+    if (closed_ || unsafe_ || pins_ || generation_ == std::numeric_limits<std::uint64_t>::max() || !active_ || ready.vacant() || !info.track || info.frame < 0 ||
         !info.width || !info.height || info.width > 16384 || info.height > 16384 ||
         info.tileCount != ready.size() || (!info.cel && info.tileCount)) return false;
     Retired* slot = nullptr;
@@ -61,7 +77,7 @@ bool CelVulkanPublication::install(const CelUploadInfo& info, CelVulkanImageSet&
         if (!slot) return false;
     }
     if (slot) { slot->images->swap(*active_); slot->serial = activeLastUse_; }
-    active_->swap(ready); info_ = info; activeLastUse_ = 0;
+    active_->swap(ready); info_ = info; activeLastUse_ = 0; ++generation_;
     return true;
 }
 bool CelVulkanPublication::collectCompleted(std::uint64_t serial) noexcept {

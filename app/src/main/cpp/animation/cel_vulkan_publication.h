@@ -78,6 +78,11 @@ public:
     // Installs without deleting old images. Returns false without changing
     // either owner or ready when pinned, retirement is full, invalid, or unsafe.
     bool install(const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept override;
+    // Capture and compare publication generation around off-thread preparation.
+    // A replacement only succeeds if nothing was installed in the meantime.
+    struct Snapshot { const CelVulkanPublication* owner = nullptr; std::uint64_t generation = 0; CelUploadInfo info{}; bool hasActive = false; };
+    bool snapshot(Snapshot& out) noexcept;
+    bool installIfUnchanged(const Snapshot& expected, const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept;
     // Caller certifies completion for all relevant GPU submissions <= serial.
     // Completed serials must never go backwards. Never called on touch paths.
     bool collectCompleted(std::uint64_t serial) noexcept;
@@ -90,12 +95,13 @@ public:
     bool unsafe() noexcept;
 
 private:
+    bool installLocked(const CelUploadInfo& info, CelVulkanImageSet& ready) noexcept;
     struct Retired { std::unique_ptr<CelVulkanImageSet> images; std::uint64_t serial = 0; };
     std::mutex mutex_;
     std::unique_ptr<CelVulkanImageSet> active_;
     std::array<Retired, kRetiredCapacity> retired_{};
     CelUploadInfo info_{};
-    std::uint64_t activeLastUse_ = 0, lastSubmitted_ = 0, completed_ = 0;
+    std::uint64_t activeLastUse_ = 0, lastSubmitted_ = 0, completed_ = 0, generation_ = 0;
     std::size_t pins_ = 0;
     bool unsafe_ = false, closed_ = false;
 };

@@ -17,6 +17,7 @@ add_library(artengine_native SHARED
     animation/cel_vulkan_readback_batch.cpp
     animation/cel_vulkan_stage.cpp
     animation/cel_vulkan_stroke.cpp
+    animation/cel_vulkan_blank.cpp
     core/vulkan_context.cpp
     core/vulkan_stroke_compositor.cpp
     interop/ahb_interop.cpp

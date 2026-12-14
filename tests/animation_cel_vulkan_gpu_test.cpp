@@ -8,6 +8,7 @@
 #include "animation/cel_gpu_workspace.h"
 #include "animation/cel_vulkan_stage.h"
 #include "animation/cel_vulkan_stroke.h"
+#include "animation/cel_vulkan_blank.h"
 #include "layers/tile_types.h"
 #include "layers/stroke_commit_commands.h"
 #include "core/vulkan_queue_sync.h"
@@ -220,6 +221,34 @@ static void testPublication(VkPhysicalDevice physical, VkDevice device, std::uin
     publication.shutdownAfterQueueIdle(); // all submitted work above has completed
 }
 
+// Reserve a non-tile-aligned blank cel and verify every private GPU tile.
+static void testBlankCelTiles(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
+    VkQueue queue, VkCommandPool pool) {
+    char temp[] = "/tmp/kravation-blank-cel-XXXXXX"; assert(mkdtemp(temp));
+    std::filesystem::path root(temp);
+    ProjectIndex index; index.width = 513; index.height = 257; index.settings = {2, 24, 1};
+    index.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, index) == CommitResult::Committed);
+    auto editor = CelEditSession::open(root);
+    assert(editor && editor->createCel(10) && editor->setExposure(1, 0, 1, 10));
+    assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+    auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+    CelVulkanPublication publication; std::mutex mutex;
+    assert(publishBlankCelTiles(*workspace, publication, physical, device, family, queue, mutex, 64u * 1024u * 1024u)
+        == CelBlankResult::Published);
+    std::vector<std::uint8_t> zeros(TILE_BYTE_SIZE, 0);
+    {
+        auto use = publication.lockForRecording();
+        auto* tiles = use.images(); assert(tiles && tiles->size() == 6);
+        for (std::uint32_t y = 0; y < 2; ++y) for (std::uint32_t x = 0; x < 3; ++x) {
+            const auto* tile = tiles->find(x, y); assert(tile);
+            verifyImage(physical, device, queue, pool, tile->image, zeros.data());
+        }
+        assert(use.submitted(1)); // verifyImage completed each submission
+    }
+    assert(publication.collectCompleted(1) && publication.shutdownAfterQueueIdle());
+    workspace.reset(); std::filesystem::remove_all(root);
+}
+
 // Exercise the production fallback compositor shader against an uploaded cel
 // view. The output is checked in linear premultiplied RGBA16F, offscreen.
 static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
@@ -392,16 +421,15 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     for (std::size_t y = 48; y < 176; ++y) for (std::size_t x = 32; x < 200; ++x) {
         auto at = (y * 256 + x) * 8; stroke[at + 1] = 0x38; stroke[at + 7] = 0x38;
     }
-    CelVulkanUploadBatch celBatch, strokeBatch; CelVulkanImageSet cel, strokeImage;
+    CelVulkanUploadBatch strokeBatch; CelVulkanImageSet strokeImage;
     constexpr VkDeviceSize budget = 64u * 1024u * 1024u;
-    assert(celBatch.initialize(physical, device, family, 256, 256, 1, budget) == VK_SUCCESS);
-    assert(strokeBatch.initialize(physical, device, family, 256, 256, 1, budget) == VK_SUCCESS);
-    assert(celBatch.stage(0, 0, blank.data(), blank.size()) && celBatch.submit(queue) == VK_SUCCESS);
-    assert(strokeBatch.stage(0, 0, stroke.data(), stroke.size()) && strokeBatch.submit(queue) == VK_SUCCESS);
-    assert(celBatch.wait(UINT64_MAX) == VK_SUCCESS && celBatch.take(cel));
-    assert(strokeBatch.wait(UINT64_MAX) == VK_SUCCESS && strokeBatch.take(strokeImage));
+    std::mutex queueMutex;
     CelVulkanPublication publication;
-    assert(publication.install({1, 0, 10, 256, 256, 1}, cel));
+    assert(publishBlankCelTiles(*work, publication, physical, device, family, queue, queueMutex, budget) == CelBlankResult::Published);
+    assert(publishBlankCelTiles(*work, publication, physical, device, family, queue, queueMutex, budget) == CelBlankResult::NotReady);
+    assert(strokeBatch.initialize(physical, device, family, 256, 256, 1, budget) == VK_SUCCESS);
+    assert(strokeBatch.stage(0, 0, stroke.data(), stroke.size()) && strokeBatch.submit(queue) == VK_SUCCESS);
+    assert(strokeBatch.wait(UINT64_MAX) == VK_SUCCESS && strokeBatch.take(strokeImage));
 
     VkSamplerCreateInfo si{}; si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     si.magFilter = si.minFilter = VK_FILTER_NEAREST; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -473,7 +501,6 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     for (std::size_t i = 0; i < expected.size(); i += 8) {
         if (expected[i + 7]) { expected[i + 1] = 0x35; expected[i + 7] = 0x35; }
     }
-    std::mutex queueMutex;
     CelPublishedStageTile stageSource{{0, 0}, 123};
     auto invalidSource = stageSource; invalidSource.coord.x = 1;
     assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &invalidSource, 1, budget)
@@ -497,7 +524,7 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
         == CelVulkanStageResult::Staged);
     assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
     publication.shutdownAfterQueueIdle();
-    work.reset(); cel.reset(); strokeImage.reset();
+    work.reset(); strokeImage.reset();
     auto reopened = CelWorkspaceSession::open(root, 1, 0); assert(reopened);
     TestPublisher publisher; std::mutex mutex;
     CelVulkanTileSink sink(physical, device, family, queue, mutex, budget, publisher);
@@ -638,6 +665,7 @@ int main(int argc, char** argv) {
     testSharedQueue(device, queue);
     testStorageToGpu(physical, device, family, queue, pool, src);
     testPublication(physical, device, family, queue, pool, src);
+    testBlankCelTiles(physical, device, family, queue, pool);
     testComposite(physical, device, family, queue, pool, argv[1]);
     testStrokeSaveReopen(physical, device, family, queue, pool, argv[2]);
     vkDestroyFence(device, fence, nullptr); vkDestroyCommandPool(device, pool, nullptr);

@@ -337,6 +337,29 @@ the GPU save gate, and mock tests cover initialization failures and fence
 results. It is not connected to the Android renderer and is not a production
 artwork-save path.
 
+## Bounded blank-cel tile preparation (experimental)
+
+`publishBlankCelTiles` prepares transparent private GPU tiles for a saved,
+empty independent cel without touching painting layers or writing tile blobs.
+It allocates the entire canvas up front, up to 64 tiles, and rejects nonblank,
+unsaved or dirty work as well as a duplicate publication of the same cel.
+The upload must complete before installation. Publication snapshots carry an
+owner and generation; if another cel is installed during preparation, the
+prepared set is discarded rather than replacing it. Upload failure or uncertainty
+is reported, with the workspace frozen on uncertain GPU outcomes.
+
+This is a **bounded prototype**, not dynamic sparse growth: 64 RGBA16F tiles
+already represent 32 MiB of image data, potentially another 32 MiB of staging,
+plus driver alignment and any old published images. The provided budget limits
+image allocations, not the total memory footprint. Work is synchronous and must
+run off input/render/lifecycle threads. Callers must serialize workspace access,
+freeze all writers, use the shared queue mutex and manage device/GLES lifetimes.
+Host mocks cover transparent initialization, refusal, allocation/fence failure
+and a concurrent publication change. Software Vulkan covers non-aligned canvas
+sizes and the guarded blank-cel stroke/save/reopen path. There is no Android
+canvas integration, undo, incremental tile allocation or Android device/lifecycle
+verification; do not use experimental storage for real artwork.
+
 ## Published-cel stroke recording (experimental)
 
 `CelPublishedStroke` records the production stroke shader against existing
@@ -377,8 +400,8 @@ publication lock, while installation, recovery and shutdown refuse until all pin
 are settled. A pin dropped without explicit safe completion marks the publication
 unsafe. This prevents the worker's waits and disk operations from holding that
 lock; it does not guarantee a nonblocking renderer, and the worker itself still
-blocks. The fixed-size published image set also does not allocate new paint tiles
-or remove existing ones. The caller must independently
+blocks. The fixed-size published image set does not dynamically allocate new paint
+tiles or remove existing ones. The caller must independently
 freeze/serialize all writers, order all GPU work, manage queue/device/GLES
 lifetimes and prevent unregistered writes; no Android renderer uses this bridge.
 Software Vulkan exercises an offscreen production-shader stroke through the

@@ -4,8 +4,10 @@
 #include "animation/cel_vulkan_publication.h"
 #include "animation/cel_vulkan_stage.h"
 #include "animation/cel_vulkan_stroke.h"
+#include "animation/cel_vulkan_blank.h"
 #include "layers/tile_types.h"
 #include <cassert>
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -28,6 +30,10 @@ static std::mutex waitGateMutex;
 static std::condition_variable waitGateCv;
 static bool blockNextWait = false, waitEntered = false, releaseWait = false;
 static std::unordered_map<VkImageView, VkImage> imageViews;
+static std::unordered_map<VkBuffer, VkDeviceSize> bufferSizes;
+static std::unordered_map<VkBuffer, VkDeviceMemory> bufferMemory;
+static bool checkBlankUpload = false;
+static int blankCopies = 0;
 static std::string strokeCommands;
 static VkImageView recordedTarget = VK_NULL_HANDLE;
 static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
@@ -80,17 +86,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice, const VkMemoryAllocate
 }
 VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice, VkDeviceMemory mem, const VkAllocationCallbacks*) { assert(!pending); assert(allocations.erase(mem) == 1); }
 VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return fail() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS; }
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*, VkBuffer* out) {
     if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    *out = id<VkBuffer>(nextId++); ++buffers; return VK_SUCCESS;
+    *out = id<VkBuffer>(nextId++); bufferSizes[*out] = info->size; ++buffers; return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) { assert(!pending); --buffers; }
-VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements* r) {
-    *r = {}; r->size = TILE_BYTE_SIZE; r->alignment = 256; r->memoryTypeBits = 1;
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) { assert(!pending); assert(bufferSizes.erase(buffer) == 1); bufferMemory.erase(buffer); --buffers; }
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice, VkBuffer buffer, VkMemoryRequirements* r) {
+    *r = {}; r->size = bufferSizes.at(buffer); r->alignment = 256; r->memoryTypeBits = 1;
 }
-VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return fail() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize) {
+    if (fail()) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    bufferMemory[buffer] = memory; return VK_SUCCESS;
+}
 VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice, VkDeviceMemory mem, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
     if (fail()) return VK_ERROR_MEMORY_MAP_FAILED;
+    if (checkBlankUpload) std::fill(allocations.at(mem).begin(), allocations.at(mem).end(), 0xa5);
     *out = allocations.at(mem).data(); return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) { assert(!pending); }
@@ -112,7 +122,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer, const VkCom
 VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer) { return fail() ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS; }
 VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
     uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {}
-VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*) {}
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer buffer, VkImage, VkImageLayout,
+    uint32_t count, const VkBufferImageCopy* regions) {
+    if (!checkBlankUpload) return;
+    const auto& bytes = allocations.at(bufferMemory.at(buffer));
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto offset = static_cast<std::size_t>(regions[i].bufferOffset);
+        assert(offset <= bytes.size() && TILE_BYTE_SIZE <= bytes.size() - offset);
+        assert(std::all_of(bytes.begin() + offset, bytes.begin() + offset + TILE_BYTE_SIZE,
+                           [](std::uint8_t b) { return b == 0; }));
+        ++blankCopies;
+    }
+}
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {}
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
     if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -150,7 +171,7 @@ struct MockPublisher final : CelVulkanPublisher {
     }
 };
 
-static void clean() { assert(!pending && images == 0 && buffers == 0 && pools == 0 && fences == 0 && allocations.empty() && imageViews.empty()); }
+static void clean() { assert(!pending && images == 0 && buffers == 0 && pools == 0 && fences == 0 && allocations.empty() && imageViews.empty() && bufferSizes.empty() && bufferMemory.empty()); }
 int main() {
     auto physical = id<VkPhysicalDevice>(1); auto device = id<VkDevice>(2); auto queue = id<VkQueue>(3);
     std::vector<std::uint8_t> raw(TILE_BYTE_SIZE, 42);
@@ -438,6 +459,68 @@ int main() {
         workspace.reset(); std::filesystem::remove_all(root);
     }
     clean();
+    // Entire blank cels have bounded, zeroed private images; publication is
+    // transactional even if another install occurs while upload is waiting.
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        char temp[] = "/tmp/kravation-vk-blank-XXXXXX"; assert(mkdtemp(temp));
+        std::filesystem::path root(temp);
+        ProjectIndex project; project.width = scenario == 3 ? 2304 : 513;
+        project.height = scenario == 3 ? 2048 : 256; project.settings = {2, 24, 1};
+        project.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, project) == CommitResult::Committed);
+        auto editor = CelEditSession::open(root);
+        assert(editor && editor->createCel(10) && editor->setExposure(1, 0, 1, 10));
+        if (scenario == 4) {
+            std::vector<std::uint8_t> encoded(LZ4_compressBound(static_cast<int>(raw.size())));
+            const int compressed = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
+                reinterpret_cast<char*>(encoded.data()), static_cast<int>(raw.size()), static_cast<int>(encoded.size()));
+            assert(compressed > 0); encoded.resize(static_cast<std::size_t>(compressed));
+            assert(editor->setTile(10, 0, 0, 250, encoded));
+        }
+        assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+        auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+        if (scenario == 5) assert(workspace->makeCel(11, false)); // unsaved selection
+        CelVulkanPublication publication; std::mutex mutex;
+        auto prepare = [&](VkDeviceSize budget) { return publishBlankCelTiles(*workspace, publication, physical, device, 0, queue, mutex, budget); };
+        const auto expectedFailure = scenario == 3 ? CelBlankResult::TooManyTiles : scenario == 4 ? CelBlankResult::NotBlank :
+            scenario == 5 ? CelBlankResult::NotReady : CelBlankResult::ResourceFailure;
+        assert(prepare(0) == expectedFailure);
+        assert(!workspace->gpuDirty() && !workspace->gpuUncertain());
+        if (scenario == 0) {
+            checkBlankUpload = true; blankCopies = 0;
+            assert(prepare(8 * TILE_BYTE_SIZE) == CelBlankResult::Published);
+            checkBlankUpload = false; assert(blankCopies == 3);
+            { auto use = publication.lockForRecording();
+              assert(use.images() && use.images()->size() == 3 && use.images()->find(2, 0)); use.discard(); }
+            assert(prepare(8 * TILE_BYTE_SIZE) == CelBlankResult::NotReady); // never replace same cel
+            auto reopened = CelWorkspaceSession::open(root, 1, 0); ResolvedCel cel;
+            assert(reopened && reopened->activeCel(cel) && cel.tiles.empty()); // blank GPU allocation not persisted
+        } else if (scenario == 1) {
+            // Prepare an alternative before starting the worker; install it while
+            // the blank upload is blocked at its fence, invalidating its snapshot.
+            CelVulkanUploadBatch otherBatch; CelVulkanImageSet other;
+            assert(otherBatch.initialize(physical, device, 0, 513, 256, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+            assert(otherBatch.stage(0, 0, raw.data(), raw.size()) && otherBatch.submit(queue) == VK_SUCCESS);
+            assert(otherBatch.wait(UINT64_MAX) == VK_SUCCESS && otherBatch.take(other));
+            { std::lock_guard<std::mutex> lock(waitGateMutex); blockNextWait = true; waitEntered = false; releaseWait = false; }
+            CelBlankResult status = CelBlankResult::NotReady;
+            std::thread worker([&] { status = prepare(8 * TILE_BYTE_SIZE); });
+            { std::unique_lock<std::mutex> lock(waitGateMutex);
+              assert(waitGateCv.wait_for(lock, std::chrono::seconds(5), [] { return waitEntered; })); }
+            assert(publication.install({1, 1, 11, 513, 256, 1}, other));
+            { std::lock_guard<std::mutex> lock(waitGateMutex); releaseWait = true; }
+            waitGateCv.notify_all(); worker.join();
+            assert(status == CelBlankResult::PublicationChanged);
+            { auto use = publication.lockForRecording(); assert(use.images() && use.info().cel == 11); use.discard(); }
+        } else if (scenario == 2) {
+            waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
+            assert(prepare(8 * TILE_BYTE_SIZE) == CelBlankResult::GpuUncertain);
+            assert(workspace->gpuUncertain());
+            CelVulkanPublication::Snapshot snapshot;
+            assert(publication.snapshot(snapshot) && !snapshot.hasActive);
+        }
+        assert(publication.shutdownAfterQueueIdle()); workspace.reset(); std::filesystem::remove_all(root);
+        clean();
+    }
     // Real publication and workspace gate around mocked Vulkan command recording.
     for (int failureMode = 0; failureMode < 4; ++failureMode) {
         char temp[] = "/tmp/kravation-vk-stroke-XXXXXX"; assert(mkdtemp(temp));
