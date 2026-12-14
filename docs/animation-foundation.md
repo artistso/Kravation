@@ -104,6 +104,32 @@ Android filesystem and compatibility tests are complete. These host
 tests do not establish power-loss behavior on every Android filesystem. Do not
 enable animation editing or put user artwork in this store yet.
 
+## Experimental independent-cel edit session
+
+`animation/cel_edit_session.h` provides an **offline, single-writer native
+prototype** for an existing validated animation index. It can create and
+duplicate sparse cels, stage compressed tile changes, change exposure ranges,
+resolve a frame, read verified tiles and publish new immutable blobs followed by
+an atomic index replacement. Duplicates initially share blobs; changing one cel
+replaces only its references, while all holds of that same cel still share its
+artwork. A blank frame and an exposed cel with no tiles are distinct.
+
+The session detects a changed on-disk index before commit, retains staged edits
+on a failed save, refuses to overwrite recovery blobs, and freezes if durability
+is uncertain. Staging is capped at 32 MiB. Caller-supplied cel and blob IDs must
+be unique; there is no ID allocator or garbage collection. This is not a
+concurrency lock: editing, backup/export and gallery duplication must not run
+concurrently, and the index comparison does not close a check/commit race.
+Opening and editing are synchronous, copy/validate whole metadata, and perform
+file I/O: they must not run on the touch or render threads. They are not yet
+suitable for professional long sequences.
+
+Host tests exercise staged edits, shared holds, copy-on-write, retry, corruption,
+stale sessions and archive round trips. No Android filesystem failure-injection,
+Vulkan upload/readback, process-kill, power-loss or real-device tests have been
+performed. **No app code calls this editor**: there is still no independent-cel
+creation, drawing, switching or UI. Do not put user artwork in it yet.
+
 ## Archive compatibility and safety
 
 A v1 archive contains the painting manifest, recognized painting tiles, optional

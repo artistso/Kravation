@@ -29,6 +29,14 @@ int main() {
           !track.setExposure(std::numeric_limits<Frame>::max() - 1, 2, 3), "reject invalid ranges");
     check(track.celAt(2) == 1 && track.celAt(7) == 1, "invalid ranges do not mutate");
 
+    ExposureTrack loaded;
+    check(loaded.loadExposures({{1, 3, 8}, {3, 5, 9}, {8, 10, 8}}), "load canonical exposure list");
+    check(loaded.celAt(1) == 8 && loaded.celAt(3) == 9 && loaded.celAt(5) == 0, "loaded boundaries");
+    check(!loaded.loadExposures({{-1, 2, 1}}) && !loaded.loadExposures({{0, 2, 0}}) &&
+          !loaded.loadExposures({{1, 3, 1}, {2, 4, 2}}) &&
+          !loaded.loadExposures({{1, 3, 1}, {3, 4, 1}}), "reject invalid loaded spans");
+    check(loaded.celAt(1) == 8 && loaded.celAt(3) == 9, "failed load preserves previous timing");
+
     // Compare range edits to a simple per-frame oracle, including gaps and overlaps.
     ExposureTrack randomTrack;
     std::vector<CelId> expected(100, 0);

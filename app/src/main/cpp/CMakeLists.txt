@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Vulkan REQUIRED)
 
 add_library(artengine_native SHARED
+    animation/cel_edit_session.cpp
     core/vulkan_context.cpp
     core/vulkan_stroke_compositor.cpp
     interop/ahb_interop.cpp

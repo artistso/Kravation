@@ -1,4 +1,4 @@
-#include "animation/cel_store.h"
+#include "animation/cel_edit_session.h"
 #include "layers/tile_types.h"
 #include "layers/undo_manager.h"
 #include "storage/document_serializer.h"
@@ -312,13 +312,31 @@ void testAnimationArchive() {
     p.cels = {{42, {{0, 0, 7, static_cast<uint32_t>(blob.size()), animation::animationCrc32(blob.data(), blob.size())}}}};
     p.tracks = {{3, "Ink", {{0, 8, 42}, {12, 20, 42}}}};
     expect(animation::commitCelProject(root, p) == animation::CommitResult::Committed, "archive fixture committed");
+    const auto secondRaw = solidTile(.7f, .1f, .3f, 1.f);
+    const auto secondCompressed = UndoRedoManager::compressTileRaw(secondRaw.data());
+    const std::vector<uint8_t> secondBlob(secondCompressed.begin(), secondCompressed.end());
+    auto editor = animation::CelEditSession::open(root);
+    expect(editor != nullptr, "cel editing session opens");
+    if (editor) {
+        expect(editor->duplicateCel(42, 43) && editor->setTile(43, 0, 0, 9, secondBlob) &&
+            editor->setExposure(3, 3, 1, 43) && editor->commit() == animation::EditCommitResult::Committed,
+            "distinct cel edit and exposure are published before export");
+    }
     expect(!DocumentSerializer::exportDirectory(root.string(), (root / "manifest.json").string()), "export cannot overwrite source manifest");
     expect(DocumentSerializer::exportDirectory(root.string(), zip.string()), "export includes valid animation");
     expect(DocumentSerializer::importZip(zip.string(), dest.string()), "animation archive imports");
     animation::ProjectIndex restored;
     expect(animation::loadCelProject(dest, restored), "restored cel index and blobs validate");
-    expect(restored.tracks.size() == 1 && restored.tracks[0].exposures.size() == 2 &&
-        restored.tracks[0].exposures[1].start == 12, "cel timing round trips");
+    expect(restored.tracks.size() == 1 && restored.tracks[0].exposures.size() == 4 &&
+        restored.tracks[0].exposures[3].start == 12, "cel timing round trips");
+    auto restoredEditor = animation::CelEditSession::open(dest);
+    animation::ResolvedCel frame;
+    std::vector<uint8_t> editedTile;
+    expect(restoredEditor && restoredEditor->resolve(3, 3, frame) && frame.id == 43 &&
+        restoredEditor->readTile(frame.id, 0, 0, editedTile) && editedTile == secondBlob,
+        "edited cel artwork and exposure survive archive import");
+    expect(restoredEditor && restoredEditor->resolve(3, 4, frame) && frame.id == 42,
+        "shared original hold survives archive import");
     expect(fs::exists(dest / "animation/blobs/8.lz4"), "unreferenced recovery blob is preserved");
     std::vector<uint8_t> restoredBlob;
     expect(animation::detail::readBounded(dest / "animation/blobs/7.lz4", animation::kMaxCelBlobBytes, restoredBlob) && restoredBlob == blob,

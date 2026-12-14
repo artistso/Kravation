@@ -24,6 +24,23 @@ class ExposureTrack {
 public:
     const std::vector<Exposure>& exposures() const { return exposures_; }
 
+    // Load canonical timing without quadratic repeated insertion. A rejected
+    // input never modifies the existing track; sequence bounds and cel ownership
+    // are validated separately by the project index.
+    bool loadExposures(const std::vector<Exposure>& exposures) {
+        Frame previousEnd = 0;
+        CelId previousCel = kBlankCel;
+        for (const auto& exposure : exposures) {
+            if (exposure.start < previousEnd || exposure.end <= exposure.start ||
+                exposure.cel == kBlankCel ||
+                (exposure.start == previousEnd && exposure.cel == previousCel)) return false;
+            previousEnd = exposure.end;
+            previousCel = exposure.cel;
+        }
+        exposures_ = exposures;
+        return true;
+    }
+
     CelId celAt(Frame frame) const {
         if (frame < 0) return kBlankCel;
         const auto it = std::upper_bound(exposures_.begin(), exposures_.end(), frame,
