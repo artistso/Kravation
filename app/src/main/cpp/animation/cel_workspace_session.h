@@ -10,7 +10,7 @@ namespace animation {
 // Offline, single-threaded prototype for the save-before-switch contract.
 // It owns its editor exclusively. None of its synchronous I/O belongs on a
 // render/input thread. It is not a project lock and does not wire up a GPU.
-enum class SwitchResult { Switched, InvalidTarget, SaveFailed, Conflict, DurabilityUncertain, Closed, RendererFailed, TooManyTiles, RevisionExhausted };
+enum class SwitchResult { Switched, InvalidTarget, SaveFailed, Conflict, DurabilityUncertain, Closed, RendererFailed, TooManyTiles, RevisionExhausted, GpuDirty };
 
 struct CelReadbackToken {
     std::uint64_t session = 0, revision = 0;
@@ -47,6 +47,8 @@ public:
 
     TrackId track() const { return track_; }
     Frame frame() const { return frame_; }
+    std::uint32_t width() const { return editor_->index().width; }
+    std::uint32_t height() const { return editor_->index().height; }
     bool dirty() const { return dirty_; }
     bool usable() const { return editor_->usable(); }
 

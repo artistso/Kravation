@@ -4,6 +4,7 @@
 #include "animation/cel_vulkan_sink.h"
 #include "animation/cel_vulkan_publication.h"
 #include "animation/cel_workspace_session.h"
+#include "animation/cel_gpu_workspace.h"
 #include "layers/tile_types.h"
 #include <vulkan/vulkan.h>
 #include <cassert>
@@ -354,8 +355,7 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     auto editor = CelEditSession::open(root);
     assert(editor && editor->createCel(10) && editor->setExposure(1, 0, 1, 10));
     assert(editor->commit() == EditCommitResult::Committed); editor.reset();
-    auto work = CelWorkspaceSession::open(root, 1, 0); assert(work);
-    CelReadbackToken token; assert(work->captureReadbackToken(token));
+    auto work = CelGpuWorkspace::open(root, 1, 0); assert(work);
 
     std::vector<std::uint8_t> blank(TILE_BYTE_SIZE), stroke(TILE_BYTE_SIZE);
     // 0.5 red, 0.5 alpha, premultiplied half-float rectangle.
@@ -418,6 +418,9 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, TILE_BYTE_SIZE);
     VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    CelDirtyCoord written{0, 0}; CelGpuWorkspace::WriteTicket write;
+    assert(work->registerGpuWrite(&written, 1, write));
+    assert(work->save() == GpuSaveResult::WritePending);
     VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
@@ -426,22 +429,29 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     Push push{0, 0, 256, 256, 0, 1.f, 0};
     vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     vkCmdDispatch(cmd, 32, 32, 1);
-    VulkanCelReadbackTile tile{0, 0, cel.find(0, 0)->image, 0};
-    assert(recordVulkanCelReadback(cmd, output.buffer, TILE_BYTE_SIZE, 256, 256, &tile, 1));
     assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
     VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
     VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
     assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    assert(work->finishGpuWrite(write, true));
+    assert(work->save() == GpuSaveResult::GpuDirty);
+    assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    CelGpuWorkspace::Snapshot snapshot; assert(work->beginReadback(snapshot));
+    assert(!work->registerGpuWrite(&written, 1, write)); // snapshot freezes writes
+    VkCommandBuffer readCmd{}; assert(vkAllocateCommandBuffers(device, &cai, &readCmd) == VK_SUCCESS);
+    assert(vkBeginCommandBuffer(readCmd, &begin) == VK_SUCCESS);
+    VulkanCelReadbackTile tile{snapshot.coords[0].x, snapshot.coords[0].y, cel.find(0, 0)->image, 0};
+    assert(recordVulkanCelReadback(readCmd, output.buffer, TILE_BYTE_SIZE, 256, 256, &tile, 1));
+    assert(vkEndCommandBuffer(readCmd) == VK_SUCCESS);
+    assert(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+    submit.pCommandBuffers = &readCmd;
+    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(std::memcmp(output.mapped, stroke.data(), TILE_BYTE_SIZE) == 0);
-    assert(work->stageReadback(token, {{0, 0, 123, static_cast<const std::uint8_t*>(output.mapped), TILE_BYTE_SIZE}}));
-    // Blob collision between staging and commit: staged pixels must survive a failed save.
-    assert(putCelBlob(root, 123, encodeTile(blank.data())));
-    assert(work->save() == EditCommitResult::NotCommitted && work->dirty());
-    assert(work->captureReadbackToken(token));
-    assert(work->stageReadback(token, {{0, 0, 124, static_cast<const std::uint8_t*>(output.mapped), TILE_BYTE_SIZE}}));
-    assert(work->save() == EditCommitResult::Committed && !work->dirty());
+    assert(work->completeReadback(snapshot, {{0, 0, 123, static_cast<const std::uint8_t*>(output.mapped), TILE_BYTE_SIZE}}));
+    assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
+    vkFreeCommandBuffers(device, pool, 1, &readCmd);
     work.reset(); cel.reset(); strokeImage.reset();
     auto reopened = CelWorkspaceSession::open(root, 1, 0); assert(reopened);
     TestPublisher publisher; std::mutex mutex;

@@ -314,13 +314,37 @@ storage path with validation. This is not live canvas integration and is not a
 basis for saving real artwork until renderer synchronization, resource lifetime,
 concurrency, lifecycle and real-device failure behavior are implemented and tested.
 
+## Experimental GPU dirty-save gate
+
+`CelGpuWorkspace` owns an offline workspace and gates saves and cel publication
+on its registered GPU changes. Before a write is recorded or submitted, a
+single serialized owner must register every affected tile; rejection means the
+renderer must not perform that write. A matching ticket certifies that the
+write was submitted and properly ordered before readback. Only one write may be
+outstanding and drawing is frozen during a readback snapshot. A snapshot has a
+session-scoped identity; every dirty tile must be supplied in order and staged
+successfully before saving or switching is allowed. Up to 64 dirty tiles are
+currently tracked; exceeding the bound rejects the write rather than forgetting
+it. Failed staging, cancelled readback and failed disk save retain dirty work.
+An uncertain write/device/fence state irreversibly freezes this experimental
+owner; it cannot recover or safely discard GPU resources for the caller.
+
+This is a **cooperative** guard, not automatic GPU tracking or synchronization:
+it cannot detect unregistered writes or verify caller-provided fence completion,
+invalidation, queue ordering, image identity, resource lifetime, GLES interop,
+or correct thread serialization. It is not wired to the Android renderer; no
+real drawing input or project lifecycle is protected by it. Destroying the gate
+also does not save edits. Host failure-injection tests and an offscreen Vulkan
+stroke/save/reopen test exercise the protocol, not real-device safety. Do not
+put user artwork in the experimental cel store yet.
+
 ## First cel drawing slice: offscreen integration test
 
 A software-Vulkan integration test creates an independent empty cel and private
 RGBA16F image, applies the **production `stroke_commit.comp` shader** to a
 synthetic premultiplied stroke, reads the result back after a fence, stages and
-saves it, reopens the cel, uploads it again and checks every pixel. A forced
-blob collision exercises failed-save retention and retry. This tests the real
+saves it, reopens the cel, uploads it again and checks every pixel. Host tests
+also force a blob collision to exercise failed-save retention and retry. This tests the real
 stroke blending shader, storage and Vulkan transfers together, but the stroke
 is synthesized: no stylus input, GLES surface, live Android document or
 front-buffer synchronization participates. It is not an in-app drawing mode.
