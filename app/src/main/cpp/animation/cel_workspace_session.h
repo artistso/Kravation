@@ -1,16 +1,21 @@
 #pragma once
 
 #include "cel_edit_session.h"
+#include "cel_tile_upload.h"
 
 namespace animation {
 
 // Offline, single-threaded prototype for the save-before-switch contract.
 // It owns its editor exclusively. None of its synchronous I/O belongs on a
 // render/input thread. It is not a project lock and does not wire up a GPU.
-enum class SwitchResult { Switched, InvalidTarget, SaveFailed, Conflict, DurabilityUncertain, Closed };
+enum class SwitchResult { Switched, InvalidTarget, SaveFailed, Conflict, DurabilityUncertain, Closed, RendererFailed, TooManyTiles };
 
 class CelWorkspaceSession {
 public:
+    // This is a temporary bound for one prepared cel, not a project/cel limit.
+    // A full transaction needs private staging resources in addition to the
+    // currently visible cel; adapters must impose their own tighter budgets.
+    static constexpr std::size_t kMaxPreparedTiles = 64;
     CelWorkspaceSession(const CelWorkspaceSession&) = delete;
     CelWorkspaceSession& operator=(const CelWorkspaceSession&) = delete;
 
@@ -82,6 +87,51 @@ public:
             case EditCommitResult::DurabilityUncertain: return SwitchResult::DurabilityUncertain;
             case EditCommitResult::Closed: return SwitchResult::Closed;
         }
+        track_ = track;
+        frame_ = frame;
+        return SwitchResult::Switched;
+    }
+
+    // Prepare one cel into a sink's private staging area. Decode only one tile
+    // at a time, and never expose partial results. Pending edits are saved after
+    // staging succeeds but before publish. If publication fails, selection and
+    // the previously displayed cel remain unchanged (the save may have worked).
+    // This is a synchronous experimental adapter contract, not GPU wiring.
+    SwitchResult switchWithPreparedTiles(TrackId track, Frame frame, CelTileUploadSink& sink) {
+        if (!editor_->usable()) return SwitchResult::Closed;
+        ResolvedCel cel;
+        if (!editor_->resolve(track, frame, cel)) return SwitchResult::InvalidTarget;
+        if (cel.tiles.size() > kMaxPreparedTiles) return SwitchResult::TooManyTiles;
+        const auto& project = editor_->index();
+        CelUploadInfo info{track, frame, cel.id, project.width, project.height, cel.tiles.size()};
+        struct Transaction {
+            CelTileUploadSink& sink;
+            bool published = false;
+            ~Transaction() { if (!published) sink.abort(); }
+        } transaction{sink};
+        if (!sink.begin(info)) return SwitchResult::RendererFailed;
+        std::vector<std::uint8_t> compressed;
+        std::vector<std::uint8_t> raw(cel.tiles.empty() ? 0 : TILE_BYTE_SIZE);
+        for (const auto& ref : cel.tiles) {
+            if (!editor_->readTile(cel.id, ref.x, ref.y, compressed) || compressed.empty() ||
+                LZ4_decompress_safe(reinterpret_cast<const char*>(compressed.data()),
+                    reinterpret_cast<char*>(raw.data()), static_cast<int>(compressed.size()),
+                    static_cast<int>(raw.size())) != static_cast<int>(TILE_BYTE_SIZE)) return SwitchResult::InvalidTarget;
+            if (!sink.stage(ref.x, ref.y, raw.data(), raw.size())) return SwitchResult::RendererFailed;
+        }
+        // A repeated selection is still useful to refresh its staged pixels;
+        // do not force a save simply because a preview was requested.
+        if (track != track_ || frame != frame_) {
+            switch (save()) {
+                case EditCommitResult::Committed: break;
+                case EditCommitResult::NotCommitted: return SwitchResult::SaveFailed;
+                case EditCommitResult::Conflict: return SwitchResult::Conflict;
+                case EditCommitResult::DurabilityUncertain: return SwitchResult::DurabilityUncertain;
+                case EditCommitResult::Closed: return SwitchResult::Closed;
+            }
+        }
+        if (!sink.publish()) return SwitchResult::RendererFailed;
+        transaction.published = true;
         track_ = track;
         frame_ = frame;
         return SwitchResult::Switched;

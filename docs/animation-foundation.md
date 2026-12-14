@@ -154,6 +154,29 @@ failed saves, corrupt targets and stale sessions. Real-device Android, filesyste
 failure injection and renderer integration remain outstanding. Do not use it
 for user artwork yet.
 
+## Experimental tile handoff contract
+
+`animation/cel_tile_upload.h` and `switchWithPreparedTiles` define a
+**simulated**, synchronous native contract for a future renderer. On a
+single-writer worker, the controller resolves one destination cel, checks each
+compressed blob and decodes one 256×256 premultiplied-linear RGBA16F tile at a
+time into a private sink. It stages all tiles before saving a dirty source and
+publishes only after a successful save; any decode, staging, save or publish
+failure aborts staging without changing selection. If publication fails after
+saving, the old selection remains and the edit is already saved. A blank or
+empty cel publishes an empty tile set. The temporary limit is 64 tiles per
+prepared cel, in addition to whatever memory the sink needs; this is not a
+long-term project or canvas limit.
+
+The included host tests use a fake transactional renderer, **not Vulkan**. A
+real adapter must ensure false publication cannot change the visible cel, keep
+old and private tiles alive until GPU fences permit release, marshal GPU work to
+the proper thread, handle cancellation and lifecycle, bound VRAM and staging,
+and coordinate writer/export/gallery access. It must not synchronously execute
+file I/O or decompression on touch/render threads or move full frames through
+JNI. The sink's `stage` data is borrowed only during the call. No production
+renderer, app UI, cel drawing or switching is connected to this contract.
+
 ## Archive compatibility and safety
 
 A v1 archive contains the painting manifest, recognized painting tiles, optional
