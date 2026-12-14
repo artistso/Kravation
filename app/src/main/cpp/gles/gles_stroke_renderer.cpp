@@ -1,4 +1,5 @@
 #include "gles/gles_stroke_renderer.h"
+#include "interop/native_fence_export.h"
 
 #include "diag/diag_android.h"
 
@@ -500,27 +501,18 @@ void GlesStrokeRenderer::renderCommittedCanvasToTarget(
 }
 
 int GlesStrokeRenderer::exportCommitFenceFd() {
-    if (!pfnEglCreateSyncKHR_ || !pfnEglDupNativeFenceFDANDROID_ || !pfnEglDestroySyncKHR_) {
-        glFlush();
-        return -1;
-    }
-
-    EGLDisplay dpy = eglGetCurrentDisplay();
-    if (dpy == EGL_NO_DISPLAY) {
-        glFlush();
-        return -1;
-    }
-
-    EGLSyncKHR sync = pfnEglCreateSyncKHR_(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
-    if (sync == EGL_NO_SYNC_KHR) {
-        glFlush();
-        return -1;
-    }
-
-    glFlush();
-    int fenceFd = pfnEglDupNativeFenceFDANDROID_(dpy, sync);
-    pfnEglDestroySyncKHR_(dpy, sync);
-    return fenceFd;
+    const EGLDisplay dpy = eglGetCurrentDisplay();
+    const bool available = dpy != EGL_NO_DISPLAY && pfnEglCreateSyncKHR_ &&
+        pfnEglDupNativeFenceFDANDROID_ && pfnEglDestroySyncKHR_;
+    // Without a valid fence, glFlush alone does not establish completion before
+    // Vulkan accesses the shared hardware buffer. Keep this fallback off the
+    // normal fast path: glFinish is only needed when fence export fails.
+    return exportNativeFenceOrFinish(available, EGL_NO_SYNC_KHR,
+        [&] { return pfnEglCreateSyncKHR_(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr); },
+        [] { glFlush(); },
+        [&](EGLSyncKHR sync) { return pfnEglDupNativeFenceFDANDROID_(dpy, sync); },
+        [&](EGLSyncKHR sync) { pfnEglDestroySyncKHR_(dpy, sync); },
+        [] { glFinish(); });
 }
 
 void GlesStrokeRenderer::waitOnVulkanFenceFd(int syncFd) {

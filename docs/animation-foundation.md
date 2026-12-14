@@ -377,6 +377,22 @@ a worker is still alive. Future integration must stop and join workers before
 shutdown and avoid holding locks needed by workers while waiting for them. The
 live canvas is not connected to the cel store and device testing is still needed.
 
+## GLES fence-export fallback
+
+The live GLES renderer normally exports a native fence after `glFlush` for
+Vulkan to wait on. When fence extensions, the EGL display, sync creation or fd
+duplication are unavailable, it now calls `glFinish` before returning no fd.
+This avoids treating a mere flush as proof of GPU completion on that fallback
+path, at the cost of a potentially expensive blocking wait. The fallback assumes
+a current, healthy GL context; host tests exercise control flow, not EGL drivers
+or context-loss behavior. The normal successful path still uses an asynchronous
+native fence.
+
+This does **not** complete the wider cross-API safety contract: Vulkan semaphore
+import failure, Vulkan fence wait/export errors, EGL wait/import failure, device
+loss, resource lifetime and propagation to the owner need separate handling and
+Android failure-injection tests before real cel artwork is entrusted to this path.
+
 ## First cel drawing slice: offscreen integration test
 
 A software-Vulkan integration test creates an independent empty cel and private
