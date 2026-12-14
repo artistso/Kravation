@@ -77,6 +77,7 @@ struct ArtEngineContext {
     std::vector<BrushStampInstance> currentStrokeStamps;
 
     bool ensureGpuSurfacesOnGlThread(uint32_t logicalW, uint32_t logicalH) {
+        if (document.gpuFaulted()) return false;
         if (!vulkanReady || !assetManager || logicalW == 0 || logicalH == 0) {
             return false;
         }
@@ -122,6 +123,7 @@ struct ArtEngineContext {
         }
         if (document.needsRestore()) {
             document.restorePending(vulkan);
+            if (document.gpuFaulted()) return false;
             document.invalidateFlattened();
         }
 
@@ -867,6 +869,10 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
                     eglFenceFd
                 );
             }
+            if (ctx->document.gpuFaulted()) {
+                if (vkDoneFd >= 0) close(vkDoneFd);
+                return; // do not reuse a surface while its GPU use is uncertain
+            }
             ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd);
             ctx->glesRenderer.clearFboTransparent(
                 ctx->activeStrokeSurface.glFbo,
@@ -893,6 +899,10 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
             ctx->camera.visibleTiles.maxTx,
             ctx->camera.visibleTiles.maxTy
         );
+        if (ctx->document.gpuFaulted()) {
+            if (compositeFd >= 0) close(compositeFd);
+            return;
+        }
         ctx->glesRenderer.waitOnVulkanFenceFd(compositeFd);
     }
 
@@ -974,10 +984,12 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeClearCanvasOnGlThr
     auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
     if (!ctx) return;
     std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->document.gpuFaulted()) return;
+    ctx->document.forgetPixels();
+    if (ctx->document.gpuFaulted()) return;
     ctx->spline.reset();
     ctx->currentStrokeStamps.clear();
     ctx->strokeOpen = false;
-    ctx->document.forgetPixels();
     if (ctx->activeStrokeSurface.glFbo != 0) {
         ctx->glesRenderer.clearFboTransparent(
             ctx->activeStrokeSurface.glFbo,

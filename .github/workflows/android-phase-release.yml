@@ -52,6 +52,7 @@ jobs:
           g++ -std=c++20 -I app/src/main/cpp tests/phase5_host_test.cpp -o /tmp/phase5_host_test && /tmp/phase5_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -pthread -I app/src/main/cpp tests/vulkan_queue_sync_host_test.cpp -o /tmp/vulkan_queue_sync_host_test && /tmp/vulkan_queue_sync_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/native_fence_export_host_test.cpp -o /tmp/native_fence_export_host_test && /tmp/native_fence_export_host_test
+          g++ -std=c++20 -Wall -Wextra -Werror -pthread -I app/src/main/cpp tests/gpu_completion_health_host_test.cpp -o /tmp/gpu_completion_health_host_test && /tmp/gpu_completion_health_host_test
           g++ -std=c++20 -I app/src/main/cpp tests/animation_exposure_host_test.cpp -o /tmp/animation_exposure_host_test && /tmp/animation_exposure_host_test
           g++ -std=c++20 -I app/src/main/cpp tests/animation_sequence_host_test.cpp -o /tmp/animation_sequence_host_test && /tmp/animation_sequence_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp -I app/src/main/cpp/third_party/lz4 tests/animation_storage_host_test.cpp app/src/main/cpp/third_party/lz4/lz4.c -o /tmp/animation_storage_host_test && /tmp/animation_storage_host_test

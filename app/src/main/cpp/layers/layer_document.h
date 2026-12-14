@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layers/undo_manager.h"
+#include "layers/gpu_completion_health.h"
 #include "layers/vulkan_tile_pool.h"
 #include "liquify/liquify_engine.h"
 #include "storage/document_serializer.h"
@@ -32,6 +33,9 @@ public:
     bool initialize(VulkanContext& vk, AAssetManager* assets);
     void shutdown();
     bool gpuReady() const { return gpuReady_; }
+    // Sticky GPU completion failure: existing state must not be saved as if
+    // unfinished readback were valid. This does not implement recovery.
+    bool gpuFaulted() const { return !gpuHealth_.healthy(); }
 
     void onCanvasResized(uint32_t width, uint32_t height);
     void invalidateFlattened();
@@ -196,7 +200,8 @@ private:
     bool createImage2D(GpuImage& image, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
     bool createScratch(GpuImage& image, VkImageUsageFlags usage);
     void destroyImage(GpuImage& image);
-    void beginGpu(VulkanContext& vk);
+    bool beginGpu(VulkanContext& vk);
+    void noteGpuFailure(VkResult result);
     void drainPrunes();
     void workerMain();
     void waitForWorkerIdle();
@@ -272,6 +277,7 @@ private:
     uint32_t canvasH_ = 0;
     uint64_t nextSerial_ = 1;
     bool gpuReady_ = false;
+    GpuCompletionHealth gpuHealth_;
     bool useBindless_ = false;
     RamBudgets budgets_{};
 
@@ -338,6 +344,6 @@ private:
     std::condition_variable inflightCv_;
     std::vector<ReadbackJob> jobs_;
     std::vector<PruneRequest> prunes_;
-    bool stopping_ = false;
+    std::atomic_bool stopping_{false};
     std::thread worker_;
 };

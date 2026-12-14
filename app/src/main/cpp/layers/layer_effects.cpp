@@ -126,7 +126,7 @@ bool LayerDocument::beginEffectSession(VulkanContext& vk) {
         cancelEffectSession(vk);
     }
 
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
 
     const VkImageUsageFlags srcUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (!createImage2D(sessionSrc_, canvasW_, canvasH_, VK_FORMAT_R16G16B16A16_SFLOAT, srcUsage)) {
@@ -583,7 +583,7 @@ bool LayerDocument::updateFilterPreview(
     }
     if (candidateSet.empty()) return true;
 
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -665,7 +665,7 @@ bool LayerDocument::applyLiquifyStep(
     const int32_t rMaxTy = std::min(bMaxTy, visMaxTy);
     if (rMinTx > rMaxTx || rMinTy > rMaxTy) return true;
 
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -722,7 +722,7 @@ bool LayerDocument::applyLiquifyStep(
 
 bool LayerDocument::resetLiquifyPreview(VulkanContext& vk) {
     if (!sessionActive_) return false;
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
     liquifyGrid_.reset();
     for (auto& entry : previewTiles_) {
         pool_.freeTile(entry.second);
@@ -734,7 +734,7 @@ bool LayerDocument::resetLiquifyPreview(VulkanContext& vk) {
 
 void LayerDocument::cancelEffectSession(VulkanContext& vk) {
     if (!sessionActive_) return;
-    beginGpu(vk);
+    if (!beginGpu(vk)) return;
     releaseEffectSessionGpu();
     invalidateFlattened();
     LOGI("Effect session cancelled");
@@ -778,7 +778,7 @@ bool LayerDocument::commitEffectSession(VulkanContext& vk, bool isLiquify, const
         return true;
     }
 
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
 
     // Free preview tiles first so the tile pool has full headroom for commit.
     for (auto& entry : previewTiles_) {
@@ -818,7 +818,7 @@ bool LayerDocument::commitEffectSession(VulkanContext& vk, bool isLiquify, const
     bool firstBatch = true;
     while (cursor < planned.size()) {
         if (!firstBatch) {
-            beginGpu(vk);
+            if (!beginGpu(vk)) return false;
         }
         firstBatch = false;
 
@@ -927,7 +927,7 @@ bool LayerDocument::commitEffectSession(VulkanContext& vk, bool isLiquify, const
     }
 
     // Wait for readback completion before freeing sessionSrc_/sessionTemp_/dispGrid_.
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
     releaseEffectSessionGpu();
     invalidateFlattened();
     LOGI("Effect session committed (%s, %zu tiles)", isLiquify ? "liquify" : "filter", planned.size());

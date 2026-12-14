@@ -440,6 +440,25 @@ projects: they do not understand their contents and some older exporters could
 silently omit them. Archive validation is not a guarantee against all malicious
 ZIPs or concurrent filesystem modification.
 
+## Live stroke readback completion guard
+
+The painting worker now consumes mapped stroke readback only after a successful
+Vulkan fence wait. A failed wait, missing mapped memory, failed stroke-submit,
+or failed command/fence/pool reset latches a GPU completion fault: the worker
+skips that readback's pruning, undo publication and journal update; pending undo
+waiters are released; subsequent guarded rendering, save, project switching,
+and exports fail rather than presenting the unconfirmed readback as saved. The
+fault is written to the in-app diagnostic ring. The completion latch is sticky;
+there is no in-process recovery. Host tests cover the guard's control flow,
+first-failure latching and concurrent observations; the complete Android worker
+failure path has **not** been fault-injected on a device.
+
+This is not a guarantee against all artwork loss: work already only in GPU or
+process memory can be lost on failure or force-close, and normal shutdown,
+device-loss recovery, semaphores, EGL import/export failures and all effect-path
+errors need additional handling. Continue keeping external `.artdoc` backups.
+Independent-cel storage is still not connected to the live canvas.
+
 ## Save failure prerequisite for cel switching
 
 The painting journal formerly cleared work before checking I/O success and

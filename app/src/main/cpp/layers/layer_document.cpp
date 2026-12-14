@@ -3,6 +3,7 @@
 #include "layers/flipbook_sequence_guard.h"
 
 #include "core/vulkan_context.h"
+#include "diag/diag_android.h"
 #include "interop/ahb_interop.h"
 
 #include <android/asset_manager.h>
@@ -747,29 +748,45 @@ void LayerDocument::transition(
     image.layout = next;
 }
 
-void LayerDocument::beginGpu(VulkanContext& vk) {
-    vk_ = &vk;
+void LayerDocument::noteGpuFailure(VkResult result) {
+    if (result == VK_SUCCESS) return;
+    const bool first = gpuHealth_.healthy();
+    gpuHealth_.observe(result);
+    if (first) KLOG_E("KravationLayers", "GPU completion failed (%d); refusing further work and saves", static_cast<int>(result));
+    undo_.stopWaiting();
+}
+
+bool LayerDocument::beginGpu(VulkanContext& vk) {
+    if (gpuFaulted()) return false;
+    if (vk_ != &vk) { noteGpuFailure(VK_ERROR_INITIALIZATION_FAILED); return false; }
     drainPrunes();
     if (submitted_) {
         if (readbackActive_) {
             std::unique_lock<std::mutex> lock(inflightMu_);
             inflightCv_.wait(lock, [&] { return copyDone_ || stopping_; });
+            if (!copyDone_ || gpuFaulted()) return false;
             readbackActive_ = false;
         } else if (fence_ != VK_NULL_HANDLE) {
-            vkWaitForFences(vk.device, 1, &fence_, VK_TRUE, UINT64_MAX);
+            const VkResult result = vkWaitForFences(vk.device, 1, &fence_, VK_TRUE, UINT64_MAX);
+            if (result != VK_SUCCESS) { noteGpuFailure(result); return false; }
         }
+        if (gpuFaulted()) return false;
         drainPrunes();
         if (fence_ != VK_NULL_HANDLE) {
-            vkResetFences(vk.device, 1, &fence_);
+            const VkResult result = vkResetFences(vk.device, 1, &fence_);
+            if (result != VK_SUCCESS) { noteGpuFailure(result); return false; }
         }
         submitted_ = false;
     }
     if (cmd_ != VK_NULL_HANDLE) {
-        vkResetCommandBuffer(cmd_, 0);
+        const VkResult result = vkResetCommandBuffer(cmd_, 0);
+        if (result != VK_SUCCESS) { noteGpuFailure(result); return false; }
     }
     if (descPool_ != VK_NULL_HANDLE) {
-        vkResetDescriptorPool(vk.device, descPool_, 0);
+        const VkResult result = vkResetDescriptorPool(vk.device, descPool_, 0);
+        if (result != VK_SUCCESS) { noteGpuFailure(result); return false; }
     }
+    return !gpuFaulted();
 }
 
 void LayerDocument::drainPrunes() {
@@ -809,12 +826,12 @@ void LayerDocument::workerMain() {
             jobs_.erase(jobs_.begin());
             workerBusy_ = true;
         }
-        if (job.fence != VK_NULL_HANDLE && vk_ != nullptr && vk_->device != VK_NULL_HANDLE) {
-            vkWaitForFences(vk_->device, 1, &job.fence, VK_TRUE, UINT64_MAX);
-        }
+        VkResult waitResult = VK_ERROR_INITIALIZATION_FAILED;
+        if (job.fence != VK_NULL_HANDLE && vk_ != nullptr && vk_->device != VK_NULL_HANDLE)
+            waitResult = vkWaitForFences(vk_->device, 1, &job.fence, VK_TRUE, UINT64_MAX);
         std::vector<CompressedTileDelta> deltas;
         std::vector<PruneRequest> localPrunes;
-        if (job.mapped != nullptr) {
+        const bool consumed = consumeCompletedReadback(gpuHealth_, waitResult, job.mapped != nullptr, [&] {
             for (const Snap& snap : job.snaps) {
                 const bool hasAfter = snap.afterOff != static_cast<size_t>(-1);
                 const uint8_t* after = hasAfter ? job.mapped + snap.afterOff : nullptr;
@@ -838,6 +855,14 @@ void LayerDocument::workerMain() {
                 }
                 deltas.push_back(std::move(delta));
             }
+        }, [&](VkResult failure) { noteGpuFailure(failure); });
+        if (!consumed) {
+            // Never inspect mapped pixels, prune tiles, or publish undo/journal
+            // after an unconfirmed GPU completion. Wake both renderer and save.
+            { std::lock_guard<std::mutex> lock(inflightMu_); copyDone_ = true; }
+            inflightCv_.notify_all();
+            { std::lock_guard<std::mutex> lock(queueMu_); workerBusy_ = false; idleCv_.notify_all(); }
+            continue;
         }
         {
             std::lock_guard<std::mutex> lock(inflightMu_);
@@ -895,11 +920,9 @@ int LayerDocument::submit(VulkanContext& vk, VkCommandBuffer cmd, int eglFenceFd
         .signalSemaphoreCount = doneSem_ != VK_NULL_HANDLE ? 1u : 0u,
         .pSignalSemaphores = doneSem_ != VK_NULL_HANDLE ? &doneSem_ : nullptr,
     };
-    if (vk.queueSync.submit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) {
-        LOGE("Tile submit failed");
-        if (job.serial != 0) {
-            undo_.appendReadback(job.serial, {}, true);
-        }
+    const VkResult submitResult = vk.queueSync.submit(vk.graphicsComputeQueue, 1, &submitInfo, fence_);
+    if (submitResult != VK_SUCCESS) {
+        noteGpuFailure(submitResult);
         return -1;
     }
     submitted_ = true;
@@ -910,7 +933,8 @@ int LayerDocument::submit(VulkanContext& vk, VkCommandBuffer cmd, int eglFenceFd
     }
     int fd = vk.exportSemaphoreSyncFd(doneSem_);
     if (fd < 0) {
-        vkWaitForFences(vk.device, 1, &fence_, VK_TRUE, UINT64_MAX);
+        const VkResult result = vkWaitForFences(vk.device, 1, &fence_, VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS) noteGpuFailure(result);
     }
     return fd;
 }
@@ -962,6 +986,7 @@ void LayerDocument::invalidateFlattened() {
 }
 
 void LayerDocument::forgetPixels() {
+    if (gpuFaulted()) return;
     if (!gpuReady_ || vk_ == nullptr) {
         for (SparseRasterLayer& layer : layers_) layer.tiles.clear();
         undo_.clear();
@@ -973,7 +998,7 @@ void LayerDocument::forgetPixels() {
         ++generation_;
         return;
     }
-    beginGpu(*vk_);
+    if (!beginGpu(*vk_)) return;
     for (SparseRasterLayer& layer : layers_) {
         freeLayerTiles(layer);
     }
@@ -1301,7 +1326,7 @@ int LayerDocument::compositeVisible(
         releaseFence();
         return -1;
     }
-    beginGpu(vk);
+    if (!beginGpu(vk)) { releaseFence(); return -1; }
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1344,7 +1369,7 @@ int LayerDocument::commitStroke(
         return compositeVisible(vk, canvas, eglFenceFd, visMinTx, visMinTy, visMaxTx, visMaxTy);
     }
 
-    beginGpu(vk);
+    if (!beginGpu(vk)) { if (eglFenceFd >= 0) close(eglFenceFd); return -1; }
     TileRange tiles = tileRangeForAabb(minX, minY, maxX, maxY, canvasW_, canvasH_);
     std::vector<PlannedTile> planned;
     if (!tiles.empty()) {
@@ -1389,7 +1414,7 @@ int LayerDocument::commitStroke(
     bool firstBatch = true;
     while (cursor < planned.size()) {
         if (!firstBatch) {
-            beginGpu(vk);
+            if (!beginGpu(vk)) { if (eglFenceFd >= 0) close(eglFenceFd); return lastFd; }
         }
         firstBatch = false;
         size_t snapshots = 0;
@@ -1516,7 +1541,7 @@ int LayerDocument::commitStroke(
 bool LayerDocument::applyCommand(VulkanContext& vk, const StrokeUndoCommand& cmd, bool useBefore) {
     SparseRasterLayer* layer = findLayer(cmd.targetLayerId);
     if (layer == nullptr) return false;
-    beginGpu(vk);
+    if (!beginGpu(vk)) return false;
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1557,6 +1582,7 @@ bool LayerDocument::applyCommand(VulkanContext& vk, const StrokeUndoCommand& cmd
     vkEndCommandBuffer(cmd_);
     ReadbackJob unused;
     submit(vk, cmd_, -1, false, unused);
+    if (gpuFaulted()) return false;
     ++generation_;
     return true;
 }
@@ -1634,10 +1660,11 @@ uint32_t LayerDocument::addLayer() {
 }
 
 bool LayerDocument::deleteLayer(uint32_t id) {
+    if (gpuFaulted()) return false;
     if (layers_.size() <= 1) return false;
     const int index = layerStorageIndex(id);
     if (index < 0) return false;
-    if (gpuReady_ && vk_ != nullptr) beginGpu(*vk_);
+    if (gpuReady_ && vk_ != nullptr && !beginGpu(*vk_)) return false;
     freeLayerTiles(layers_[static_cast<size_t>(index)]);
     undo_.eraseLayer(id);
     layers_.erase(layers_.begin() + index);
@@ -1837,7 +1864,7 @@ void LayerDocument::uploadDecodedTiles(VulkanContext& vk, const std::vector<std:
     constexpr size_t kBatch = 16;
     for (size_t cursor = 0; cursor < tiles.size(); cursor += kBatch) {
         const size_t end = std::min(tiles.size(), cursor + kBatch);
-        beginGpu(vk);
+        if (!beginGpu(vk)) return;
         VkCommandBufferBeginInfo begin = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -1883,6 +1910,7 @@ void LayerDocument::uploadDecodedTiles(VulkanContext& vk, const std::vector<std:
 }
 
 bool LayerDocument::bindProject(const std::string& directory) {
+    if (gpuFaulted()) return false;
     if (store_.isOpen() && !flushPendingSaves(nullptr, 0)) return false;
     if (!store_.open(directory)) {
         return false;
@@ -1907,8 +1935,8 @@ void LayerDocument::restorePending(VulkanContext& vk) {
     if (!needsRestore_ || !gpuReady_) {
         return;
     }
+    if (!beginGpu(vk)) return;
     needsRestore_ = false;
-    beginGpu(vk);
     for (SparseRasterLayer& layer : layers_) {
         freeLayerTiles(layer);
     }
@@ -1950,6 +1978,7 @@ void LayerDocument::restorePending(VulkanContext& vk) {
 
 bool LayerDocument::flushPendingSaves(const uint8_t* thumbnail, size_t thumbnailBytes) {
     waitForWorkerIdle();
+    if (gpuFaulted()) return false;
     if (thumbnail != nullptr && thumbnailBytes > 0) {
         store_.setThumbnail(thumbnail, thumbnailBytes);
     }
@@ -1959,7 +1988,7 @@ bool LayerDocument::flushPendingSaves(const uint8_t* thumbnail, size_t thumbnail
 bool LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes) {
     if (!flushPendingSaves(thumbnail, thumbnailBytes)) return false;
     if (gpuReady_ && vk_ != nullptr) {
-        beginGpu(*vk_);
+        if (!beginGpu(*vk_)) return false;
         for (SparseRasterLayer& layer : layers_) {
             freeLayerTiles(layer);
         }
@@ -1988,12 +2017,14 @@ bool LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailByt
 bool LayerDocument::exportArtdoc(const std::string& zipPath) {
     if (!store_.isOpen()) return false;
     waitForWorkerIdle();
+    if (gpuFaulted()) return false;
     return store_.exportZip(zipPath);
 }
 
 bool LayerDocument::exportPng(const std::string& pngPath) {
     if (!store_.isOpen()) return false;
     waitForWorkerIdle();
+    if (gpuFaulted()) return false;
     if (!store_.flush()) return false;
     return store_.exportPng(pngPath);
 }
@@ -2002,6 +2033,7 @@ bool LayerDocument::exportFlipbookFramePng(uint32_t layerId, const std::string& 
     if (!store_.isOpen() || expectedDirectory.empty() || store_.directory() != expectedDirectory ||
         layerId == 0 || flipbookLayer_ != layerId) return false;
     waitForWorkerIdle();
+    if (gpuFaulted()) return false;
     if (!store_.flush()) return false;
     return store_.exportFlipbookFramePng(layerId, pngPath);
 }
@@ -2020,6 +2052,7 @@ bool LayerDocument::prepareFlipbookSequence(const std::string& expectedDirectory
     const std::vector<uint32_t>& frameIds, uint32_t& generation) {
     if (!checkFlipbookSequence(expectedDirectory, frameIds, generation_)) return false;
     waitForWorkerIdle();
+    if (gpuFaulted()) return false;
     if (!store_.flush()) return false;
     generation = generation_;
     return true;
@@ -2030,6 +2063,7 @@ bool LayerDocument::exportFlipbookSequenceFramePng(uint32_t layerId, const std::
     if (!checkFlipbookSequence(expectedDirectory, frameIds, generation) ||
         std::find(frameIds.begin(), frameIds.end(), layerId) == frameIds.end()) return false;
     waitForWorkerIdle();
+    if (gpuFaulted()) return false;
     if (!store_.flush()) return false;
     return store_.exportFlipbookFramePng(layerId, pngPath);
 }
@@ -2085,6 +2119,7 @@ uint32_t LayerDocument::duplicateLayer(VulkanContext& vk, uint32_t id) {
         coords.push_back(entry.first);
     }
     waitForWorkerIdle();
+    if (gpuFaulted()) return 0;
     if (store_.isOpen()) {
         store_.flush();
     }
