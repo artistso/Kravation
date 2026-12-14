@@ -1,4 +1,5 @@
 #include "animation/cel_vulkan_upload.h"
+#include "animation/cel_vulkan_readback.h"
 #include "animation/cel_vulkan_batch.h"
 #include "animation/cel_vulkan_sink.h"
 #include "animation/cel_vulkan_publication.h"
@@ -105,6 +106,31 @@ static void verifyImage(VkPhysicalDevice physical, VkDevice device, VkQueue queu
     vkDestroyFence(device, fence, nullptr);
     vkUnmapMemory(device, output.memory); vkDestroyBuffer(device, output.buffer, nullptr); vkFreeMemory(device, output.memory, nullptr);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
+}
+// Exercise the completed, host-visible readback bytes through offline storage.
+static void testReadbackToStorage(const std::uint8_t* bytes) {
+    char temp[] = "/tmp/kravation-gpu-readback-XXXXXX"; assert(mkdtemp(temp));
+    std::filesystem::path root(temp);
+    ProjectIndex index; index.width = 512; index.height = 256; index.settings = {2, 24, 1};
+    index.tracks = {{1, "Ink", {}}};
+    assert(commitCelProject(root, index) == CommitResult::Committed);
+    auto editor = CelEditSession::open(root);
+    assert(editor && editor->createCel(10) && editor->setExposure(1, 0, 1, 10));
+    assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+    auto work = CelWorkspaceSession::open(root, 1, 0); assert(work);
+    CelReadbackToken token; assert(work->captureReadbackToken(token));
+    assert(work->stageReadback(token, {{0, 0, 101, bytes, TILE_BYTE_SIZE},
+                                      {1, 0, 102, bytes + TILE_BYTE_SIZE, TILE_BYTE_SIZE}}));
+    assert(work->save() == EditCommitResult::Committed); work.reset();
+    auto saved = CelWorkspaceSession::open(root, 1, 0); assert(saved);
+    for (unsigned i = 0; i < 2; ++i) {
+        std::vector<std::uint8_t> compressed, decoded(TILE_BYTE_SIZE);
+        assert(saved->readTile(i, 0, compressed));
+        assert(LZ4_decompress_safe(reinterpret_cast<const char*>(compressed.data()),
+            reinterpret_cast<char*>(decoded.data()), static_cast<int>(compressed.size()), TILE_BYTE_SIZE) == TILE_BYTE_SIZE);
+        assert(std::memcmp(decoded.data(), bytes + i * TILE_BYTE_SIZE, TILE_BYTE_SIZE) == 0);
+    }
+    saved.reset(); std::filesystem::remove_all(root);
 }
 static void testStorageToGpu(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
     VkQueue queue, VkCommandPool pool, const std::uint8_t* raw) {
@@ -373,16 +399,8 @@ int main(int argc, char** argv) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
     VulkanCelUploadTile tiles[] = {{0, 0, a.image, 0}, {1, 0, b.image, TILE_BYTE_SIZE}};
     assert(recordVulkanCelUpload(cmd, source.buffer, 2 * TILE_BYTE_SIZE, 512, 256, tiles, 2));
-    for (int i = 0; i < 2; ++i) {
-        VkBufferImageCopy region{}; region.bufferOffset = static_cast<VkDeviceSize>(i) * TILE_BYTE_SIZE;
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {256, 256, 1};
-        vkCmdCopyImageToBuffer(cmd, tiles[i].image, VK_IMAGE_LAYOUT_GENERAL, dest.buffer, 1, &region);
-    }
-    VkBufferMemoryBarrier host{}; host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    host.buffer = dest.buffer; host.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
+    VulkanCelReadbackTile readTiles[] = {{0, 0, a.image, 0}, {1, 0, b.image, TILE_BYTE_SIZE}};
+    assert(recordVulkanCelReadback(cmd, dest.buffer, 2 * TILE_BYTE_SIZE, 512, 256, readTiles, 2));
     assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
     VkFenceCreateInfo fenceInfo{}; fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence{}; assert(vkCreateFence(device, &fenceInfo, nullptr, &fence) == VK_SUCCESS);
@@ -390,6 +408,7 @@ int main(int argc, char** argv) {
     assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(std::memcmp(source.mapped, dest.mapped, 2 * TILE_BYTE_SIZE) == 0);
+    testReadbackToStorage(static_cast<const std::uint8_t*>(dest.mapped));
 
     // Exercise the real resource-owning batch on the software Vulkan driver.
     {
@@ -424,7 +443,10 @@ int main(int argc, char** argv) {
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {256, 256, 1};
             vkCmdCopyImageToBuffer(cmd2, ready.tiles()[i].image, VK_IMAGE_LAYOUT_GENERAL, result.buffer, 1, &region);
         }
-        VkBufferMemoryBarrier host2 = host; host2.buffer = result.buffer;
+        VkBufferMemoryBarrier host2{}; host2.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        host2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host2.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        host2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; host2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host2.buffer = result.buffer; host2.size = VK_WHOLE_SIZE;
         vkCmdPipelineBarrier(cmd2, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host2, 0, nullptr);
         assert(vkEndCommandBuffer(cmd2) == VK_SUCCESS);
         VkFence fence2{}; assert(vkCreateFence(device, &fenceInfo, nullptr, &fence2) == VK_SUCCESS);

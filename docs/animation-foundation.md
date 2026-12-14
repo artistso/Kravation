@@ -286,6 +286,34 @@ the live Android canvas, implement GPU readback/painting, or test tablet GPUs.
 Renderer publication, previous-image retirement, interop fences, device loss,
 lifecycle and input synchronization must be solved before enabling cel editing.
 
+## Experimental GPU readback and staging (not in the app)
+
+A standalone command recorder validates up to 64 full sparse RGBA16F tiles,
+then records image-to-buffer copies and transfer/host memory barriers. It does
+not allocate, submit, wait, invalidate memory, track GPU writes, retain resources
+or save anything. The caller must serialize image access, supply correctly
+created resources in `GENERAL`, keep them alive through a successful fence,
+synchronize other queues and host access, and invalidate noncoherent memory
+with the required alignment. It does not solve GLES/Vulkan interop or device loss.
+
+An offline workspace can capture an in-process session/selection/revision token,
+compress completed raw tiles with LZ4, and stage up to 64 replacements or explicit
+erasures together. Invalid input, duplicate coordinates, blob conflicts and
+capacity failures leave the prior in-memory edits unchanged. Tokens reject
+other sessions, selection changes and subsequent workspace edits, including a
+switch away and back. Tokens are not persistent or a GPU write tracker: callers
+must independently freeze or version **all** GPU modifications until staging,
+and may not reuse tokens across process restarts. Successful staging is not a
+save; commit remains necessary and failed saves must be retried. The existing
+single-writer and crash/durability limitations still apply. Allocation failure
+may terminate the process in builds without C++ exceptions.
+
+Host tests exercise stale tokens, isolation, atomic failure, collisions, retry,
+compression and reopening; CI also tests a software-Vulkan readback into the
+storage path with validation. This is not live canvas integration and is not a
+basis for saving real artwork until renderer synchronization, resource lifetime,
+concurrency, lifecycle and real-device failure behavior are implemented and tested.
+
 ## Archive compatibility and safety
 
 A v1 archive contains the painting manifest, recognized painting tiles, optional

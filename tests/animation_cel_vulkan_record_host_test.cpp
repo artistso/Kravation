@@ -1,4 +1,5 @@
 #include "animation/cel_vulkan_upload.h"
+#include "animation/cel_vulkan_readback.h"
 #include "layers/tile_types.h"
 #include <cassert>
 #include <cstdint>
@@ -33,6 +34,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPi
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer buffer, VkImage image,
     VkImageLayout layout, uint32_t count, const VkBufferImageCopy* regions) {
     assert(count == 1); copies.push_back({buffer, image, layout, regions[0]}); order.push_back(2);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer, VkImage image, VkImageLayout layout,
+    VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
+    assert(count == 1); copies.push_back({buffer, image, layout, regions[0]}); order.push_back(3);
 }
 
 int main() {
@@ -94,5 +100,33 @@ int main() {
     tiles[1] = second; tiles[1].bufferOffset = 0;
     assert(recordVulkanCelUpload(cmd, buffer, TILE_BYTE_SIZE, 300, 300, tiles, 2));
     assert(copies.size() == 2 && copies[1].region.bufferOffset == 0);
+    barriers.clear(); copies.clear(); order.clear();
+    VulkanCelReadbackTile readTiles[] = {{0, 0, handle<VkImage>(10), 0},
+                                          {1, 1, handle<VkImage>(11), TILE_BYTE_SIZE}};
+    assert(recordVulkanCelReadback(cmd, buffer, 2 * TILE_BYTE_SIZE, 300, 300, readTiles, 2));
+    assert(order == std::vector<int>({1, 3, 3, 1}) && barriers.size() == 2 && copies.size() == 2);
+    assert(barriers[0].images[0].oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+        barriers[0].images[0].newLayout == VK_IMAGE_LAYOUT_GENERAL &&
+        barriers[0].images[0].dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
+    assert(barriers[1].buffers[0].srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
+        barriers[1].buffers[0].dstAccessMask == VK_ACCESS_HOST_READ_BIT);
+    assert(copies[1].layout == VK_IMAGE_LAYOUT_GENERAL && copies[1].region.bufferOffset == TILE_BYTE_SIZE);
+    barriers.clear(); copies.clear(); order.clear();
+    auto invalidRead = [&](const VulkanCelReadbackTile* t, size_t n, VkDeviceSize size) {
+        assert(!recordVulkanCelReadback(cmd, buffer, size, 300, 300, t, n));
+        assert(order.empty());
+    };
+    invalidRead(readTiles, 65, 2 * TILE_BYTE_SIZE);
+    invalidRead(nullptr, 2, 2 * TILE_BYTE_SIZE);
+    invalidRead(readTiles, 2, 2 * TILE_BYTE_SIZE - 1);
+    auto original = readTiles[1];
+    readTiles[1].bufferOffset = 8; invalidRead(readTiles, 2, 2 * TILE_BYTE_SIZE);
+    readTiles[1] = original; readTiles[1].bufferOffset++;
+    invalidRead(readTiles, 2, 2 * TILE_BYTE_SIZE + 8);
+    readTiles[1] = original; readTiles[1].image = readTiles[0].image;
+    invalidRead(readTiles, 2, 2 * TILE_BYTE_SIZE);
+    readTiles[1] = original; readTiles[1].x = 0; readTiles[1].y = 0;
+    invalidRead(readTiles, 2, 2 * TILE_BYTE_SIZE);
+    assert(recordVulkanCelReadback(cmd, VK_NULL_HANDLE, 0, 1, 1, nullptr, 0) && order.empty());
     std::cout << "animation cel Vulkan command tests passed\n";
 }

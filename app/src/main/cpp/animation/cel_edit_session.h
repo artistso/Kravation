@@ -20,6 +20,14 @@ struct ResolvedCel {
     std::vector<CelTileRef> tiles;       // immutable sparse tile references
 };
 
+// One staged sparse-tile replacement. blob == 0 and empty bytes means erase;
+// otherwise bytes must contain one verified compressed RGBA16F tile.
+struct CelTileUpdate {
+    std::uint32_t x = 0, y = 0;
+    std::uint64_t blob = 0;
+    std::vector<std::uint8_t> bytes;
+};
+
 class CelEditSession {
 public:
     static constexpr std::size_t kMaxStagedBytes = 32u << 20;
@@ -113,6 +121,57 @@ public:
         if (tile == edited->tiles.end()) edited->tiles.push_back(ref); else *tile = ref;
         if (!replaceIfEncodable(std::move(next))) return false;
         if (staged == staged_.end()) { stagedBytes_ += bytes.size(); staged_.emplace(blobId, bytes); }
+        return true;
+    }
+
+    // All-or-nothing metadata/staging update for one completed readback batch.
+    // Validates every tile, ID, disk collision, and limit before publication.
+    // This is in-memory atomicity, not durability; commit() is still required.
+    static constexpr std::size_t kMaxTileUpdates = 64;
+    bool applyTileBatch(CelId id, const std::vector<CelTileUpdate>& updates) {
+        if (!usable_ || !findCel(id) || updates.empty() || updates.size() > kMaxTileUpdates) return false;
+        std::unordered_set<std::uint64_t> coordinates;
+        std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> additions;
+        std::size_t addedBytes = 0;
+        ProjectIndex next = index_;
+        auto* edited = findCel(next, id);
+        for (const auto& update : updates) {
+            if (update.x >= (index_.width + 255) / 256 || update.y >= (index_.height + 255) / 256 ||
+                !coordinates.insert((std::uint64_t(update.x) << 32) | update.y).second) return false;
+            auto tile = std::find_if(edited->tiles.begin(), edited->tiles.end(),
+                [&](const CelTileRef& t) { return t.x == update.x && t.y == update.y; });
+            if (!update.blob) {
+                if (!update.bytes.empty()) return false;
+                if (tile != edited->tiles.end()) edited->tiles.erase(tile);
+                continue;
+            }
+            if (!detail::validBlob(update.bytes)) return false;
+            const auto staged = staged_.find(update.blob);
+            const auto added = additions.find(update.blob);
+            if ((staged != staged_.end() && staged->second != update.bytes) ||
+                (added != additions.end() && added->second != update.bytes)) return false;
+            if (staged == staged_.end() && added == additions.end()) {
+                if (addedBytes > kMaxStagedBytes - stagedBytes_ ||
+                    update.bytes.size() > kMaxStagedBytes - stagedBytes_ - addedBytes) return false;
+                std::error_code ec;
+                const auto status = fs::symlink_status(detail::blobPath(root_, update.blob), ec);
+                if (ec && ec != std::errc::no_such_file_or_directory) return false;
+                if (status.type() != fs::file_type::not_found) {
+                    std::vector<std::uint8_t> existing;
+                    if (!detail::readBounded(detail::blobPath(root_, update.blob), kMaxCelBlobBytes, existing) || existing != update.bytes) return false;
+                }
+                addedBytes += update.bytes.size();
+                additions.emplace(update.blob, update.bytes);
+            }
+            CelTileRef ref{update.x, update.y, update.blob, static_cast<std::uint32_t>(update.bytes.size()),
+                animationCrc32(update.bytes.data(), update.bytes.size())};
+            if (tile == edited->tiles.end()) edited->tiles.push_back(ref); else *tile = ref;
+        }
+        std::vector<std::uint8_t> encoded;
+        if (!encodeProjectIndex(next, encoded)) return false;
+        for (auto& [blob, bytes] : additions) staged_.emplace(blob, std::move(bytes));
+        stagedBytes_ += addedBytes;
+        index_ = std::move(next);
         return true;
     }
 
