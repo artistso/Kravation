@@ -254,7 +254,7 @@ Do not use this path for user artwork yet.
 for a single ordered GPU queue. A renderer takes a scoped recording lock before
 borrowing the active image set and reports a strictly increasing serial after
 a successful submission. Publishing swaps in the new set without destroying the
-old one; up to three old sets are retained until the caller certifies through
+old one, unless a worker pin temporarily refuses installation; up to three old sets are retained until the caller certifies through
 `collectCompleted` that their last-use serial has finished. If the queue is full,
 publication fails without changing the current set. If a borrowed set is
 released without reporting or explicitly discarding its use, publication and
@@ -339,7 +339,7 @@ artwork-save path.
 
 ## Published-cel readback bridge (experimental)
 
-`stagePublishedCelDirtyTiles` resolves dirty tile images from a locked
+`stagePublishedCelDirtyTiles` resolves dirty tile images from a pinned
 `CelVulkanPublication`, rather than trusting raw image handles supplied by the
 caller. It checks the selected track, frame, cel ID, dimensions and Vulkan device,
 rejects missing tiles or erasures that conflict with a present tile, and retains
@@ -349,15 +349,21 @@ the caller must retain the device and image owners. Successful staging still
 requires a separate durable save. Blob IDs and the full dirty-coordinate set
 remain caller-supplied and are validated by the underlying workspace gate.
 
-The synchronous worker holds the publication lock through GPU waits and disk
-staging. That can block any renderer sharing the lock, so it is not a suitable
-live-canvas implementation yet. The fixed-size published image set also does not
-allocate new paint tiles or remove existing ones. The caller must independently
+The synchronous worker now holds a bounded pin rather than the publication mutex
+through GPU waits and disk staging. Other recording uses can acquire the short
+publication lock, while installation, recovery and shutdown refuse until all pins
+are settled. A pin dropped without explicit safe completion marks the publication
+unsafe. This prevents the worker's waits and disk operations from holding that
+lock; it does not guarantee a nonblocking renderer, and the worker itself still
+blocks. The fixed-size published image set also does not allocate new paint tiles
+or remove existing ones. The caller must independently
 freeze/serialize all writers, order all GPU work, manage queue/device/GLES
 lifetimes and prevent unregistered writes; no Android renderer uses this bridge.
 Software Vulkan exercises an offscreen production-shader stroke through the
-publication, readback, save and reopen. Host mocks cover wrong selection, failure
-and retention; neither verifies real Android driver or lifecycle behavior.
+publication, readback, save and reopen. Host mocks hold a readback at its GPU
+wait while a recording use acquires the lock, check replacement/shutdown refusal,
+wrong selection, pin bounds, failure and retention. These tests do not verify
+real Android driver behavior or app lifecycle.
 
 ## Experimental fenced GPU-to-cel staging bridge
 

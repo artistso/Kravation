@@ -32,10 +32,10 @@ CelVulkanStageResult stageCelVulkanDirtyTiles(CelGpuWorkspace& workspace,
 // published image set has no tile at that coordinate. Other IDs must refer to
 // a present tile and must be fresh for the project.
 struct CelPublishedStageTile { CelDirtyCoord coord; std::uint64_t blob = 0; };
-// Like stageCelVulkanDirtyTiles, but resolves images while holding the published
-// set's lock and rejects a track/frame/cel/dimensions mismatch. It holds that
-// lock across blocking GPU wait and disk staging: WORKER ONLY; renderers must
-// not wait on it from latency-sensitive threads. Writes must already be frozen
+// Like stageCelVulkanDirtyTiles, but pins the published set and rejects a
+// track/frame/cel/dimensions mismatch. The publication mutex is not held during
+// GPU waits or disk staging, but replacing the set is refused while pinned.
+// This operation remains blocking: WORKER ONLY. Writes must already be frozen
 // and ordered; all workspace access must be externally serialized. This protects
 // only this publication's image lifetimes, not other queues, GLES, device or
 // renderer teardown. An uncertain GPU result leaves the publication unsafe and

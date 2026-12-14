@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <iostream>
 #include <filesystem>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +21,9 @@ static uintptr_t nextId = 100;
 static int failAt = 0, calls = 0, images = 0, buffers = 0, pools = 0, fences = 0, waits = 0;
 static bool pending = false;
 static VkResult waitOverride = VK_SUCCESS;
+static std::mutex waitGateMutex;
+static std::condition_variable waitGateCv;
+static bool blockNextWait = false, waitEntered = false, releaseWait = false;
 static std::unordered_map<VkImageView, VkImage> imageViews;
 static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
 static bool fail() { return ++calls == failAt; }
@@ -94,6 +101,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t, const VkSubmitIn
 VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice, VkFence) { return pending ? VK_NOT_READY : VK_SUCCESS; }
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t timeout) {
     ++waits;
+    {
+        std::unique_lock<std::mutex> lock(waitGateMutex);
+        if (blockNextWait) {
+            blockNextWait = false; waitEntered = true; waitGateCv.notify_all();
+            waitGateCv.wait(lock, [] { return releaseWait; });
+        }
+    }
     if (waitOverride != VK_SUCCESS) {
         const VkResult result = waitOverride;
         waitOverride = VK_SUCCESS;
@@ -263,6 +277,22 @@ int main() {
         };
         assert(install() && images == 1);
         {
+            std::vector<std::unique_ptr<CelVulkanPublication::Pin>> pins;
+            for (std::size_t i = 0; i < CelVulkanPublication::kMaxPins; ++i) {
+                auto pin = publication.pinForSynchronousReadback();
+                assert(pin && pin->images() && pin->info().cel == 100);
+                pins.push_back(std::move(pin));
+            }
+            assert(!publication.pinForSynchronousReadback());
+            { auto use = publication.lockForRecording(); assert(use.images()); use.discard(); }
+            assert(!install() && images == 1);
+            assert(!publication.shutdownAfterQueueIdle() && !publication.recoverAfterQueueIdle());
+            for (auto& pin : pins) { pin->finish(true); assert(!pin->images()); }
+        }
+        { auto pin = publication.pinForSynchronousReadback(); assert(pin); } // unresolved is unsafe
+        assert(publication.unsafe() && !publication.pinForSynchronousReadback());
+        assert(publication.recoverAfterQueueIdle());
+        {
             auto use = publication.lockForRecording();
             assert(use.images() && use.info().cel == 100 && use.submitted(1));
         }
@@ -351,6 +381,32 @@ int main() {
             == CelVulkanStageResult::NotReady);
         assert(!publication.unsafe() && workspace->gpuDirty());
         info.frame = 0; assert(install() && publication.collectCompleted(0));
+        // Hold a real stage operation at its mocked GPU wait. A renderer can
+        // still take a short Use lock, while replacement and shutdown refuse.
+        CelVulkanUploadBatch alternativeBatch; CelVulkanImageSet alternative;
+        assert(alternativeBatch.initialize(physical, device, 0, 512, 256, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+        assert(alternativeBatch.stage(0, 0, raw.data(), raw.size()) && alternativeBatch.submit(queue) == VK_SUCCESS);
+        assert(alternativeBatch.wait(UINT64_MAX) == VK_SUCCESS && alternativeBatch.take(alternative));
+        { std::lock_guard<std::mutex> lock(waitGateMutex); blockNextWait = true; waitEntered = false; releaseWait = false; }
+        CelVulkanStageResult stageResult = CelVulkanStageResult::NotReady;
+        std::thread worker([&] {
+            stageResult = stagePublishedCelDirtyTiles(*workspace, publication, physical, device, 0, queue,
+                                                       queueMutex, &tile, 1, 8 * TILE_BYTE_SIZE);
+        });
+        {
+            std::unique_lock<std::mutex> lock(waitGateMutex);
+            assert(waitGateCv.wait_for(lock, std::chrono::seconds(5), [] { return waitEntered; }));
+        }
+        { auto use = publication.lockForRecording(); assert(use.images() && use.info().cel == 10); use.discard(); }
+        assert(!publication.install(info, alternative) && !alternative.vacant());
+        assert(!publication.shutdownAfterQueueIdle() && !publication.recoverAfterQueueIdle());
+        { std::lock_guard<std::mutex> lock(waitGateMutex); releaseWait = true; }
+        waitGateCv.notify_all(); worker.join();
+        assert(stageResult == CelVulkanStageResult::Staged && !publication.unsafe());
+        alternative.reset();
+        assert(workspace->save() == GpuSaveResult::Committed);
+        assert(workspace->registerGpuWrite(coords, 1, write) && workspace->finishGpuWrite(write, true));
+        tile.blob = 103;
         waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
         assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, 0, queue, queueMutex, &tile, 1, 8 * TILE_BYTE_SIZE)
             == CelVulkanStageResult::GpuUncertain);
