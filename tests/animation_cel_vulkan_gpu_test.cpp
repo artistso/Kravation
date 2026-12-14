@@ -1,6 +1,7 @@
 #include "animation/cel_vulkan_upload.h"
 #include "animation/cel_vulkan_batch.h"
 #include "animation/cel_vulkan_sink.h"
+#include "animation/cel_vulkan_publication.h"
 #include "animation/cel_workspace_session.h"
 #include "layers/tile_types.h"
 #include <vulkan/vulkan.h>
@@ -155,6 +156,36 @@ static void testStorageToGpu(VkPhysicalDevice physical, VkDevice device, std::ui
     assert(change(2, budget) == SwitchResult::Switched && publisher.info.cel == kBlankCel && publisher.visible.size() == 0);
     publisher.retired.reset(); publisher.visible.reset(); workspace.reset();
     std::filesystem::remove_all(root);
+}
+
+// Exercise the actual publication/serial retirement owner with the software
+// Vulkan driver. The test waits for each reader before certifying completion.
+static void testPublication(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
+    VkQueue queue, VkCommandPool pool, const std::uint8_t* raw) {
+    CelVulkanPublication publication;
+    std::mutex queueMutex;
+    CelUploadInfo info{1, 0, 20, 256, 256, 1};
+    auto install = [&](const std::uint8_t* bytes) {
+        CelVulkanTileSink sink(physical, device, family, queue, queueMutex, 64u * 1024u * 1024u, publication);
+        return sink.begin(info) && sink.stage(0, 0, bytes, TILE_BYTE_SIZE) && sink.publish();
+    };
+    assert(install(raw));
+    {
+        auto use = publication.lockForRecording();
+        const auto* images = use.images(); assert(images && images->find(0, 0) && use.info().cel == 20);
+        verifyImage(physical, device, queue, pool, images->find(0, 0)->image, raw);
+        assert(use.submitted(1));
+    }
+    info.frame = 1; info.cel = 21; assert(install(raw + TILE_BYTE_SIZE));
+    assert(publication.collectCompleted(0)); // the first serial is not yet certified
+    {
+        auto use = publication.lockForRecording();
+        const auto* images = use.images(); assert(images && use.info().cel == 21);
+        verifyImage(physical, device, queue, pool, images->find(0, 0)->image, raw + TILE_BYTE_SIZE);
+        assert(use.submitted(2));
+    }
+    assert(publication.collectCompleted(1) && publication.collectCompleted(2));
+    publication.shutdownAfterQueueIdle(); // all submitted work above has completed
 }
 
 // Exercise the production fallback compositor shader against an uploaded cel
@@ -414,6 +445,7 @@ int main(int argc, char** argv) {
         assert(pending.stage(0, 0, src, TILE_BYTE_SIZE) && pending.submit(queue) == VK_SUCCESS);
     }
     testStorageToGpu(physical, device, family, queue, pool, src);
+    testPublication(physical, device, family, queue, pool, src);
     testComposite(physical, device, family, queue, pool, argv[1]);
     vkDestroyFence(device, fence, nullptr); vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyImage(device, a.image, nullptr); vkFreeMemory(device, a.memory, nullptr);

@@ -169,8 +169,8 @@ prepared cel, in addition to whatever memory the sink needs; this is not a
 long-term project or canvas limit.
 
 The host contract tests use a fake transactional renderer. An experimental
-Vulkan sink now uses the separate upload batch (below), but the app has no
-publisher implementation. A real app adapter must ensure false publication cannot change the visible cel, keep
+Vulkan sink now uses the separate upload batch and experimental serial-based
+publication owner (below), but the app has no publisher integration. A real app adapter must ensure false publication cannot change the visible cel, keep
 old and private tiles alive until GPU fences permit release, marshal GPU work to
 the proper thread, handle cancellation and lifecycle, bound VRAM and staging,
 and coordinate writer/export/gallery access. It must not synchronously execute
@@ -236,7 +236,7 @@ storage-to-software-Vulkan path with a simulated publisher, byte-level GPU
 readback, blank cels, corrupt storage, failed publication, cancellation and
 save/reopen. Mock tests exercise allocation/fence and retirement ownership.
 
-The publisher is a **trusted, unimplemented app boundary**: it must marshal to
+The publisher remains a **trusted, unintegrated app boundary**: it must marshal to
 the render owner, atomically transfer ownership, preserve old images until all
 GPU readers finish, and make no changes on refusal. All submitters on the queue
 must share the same mutex; the existing app renderer does not yet do that. The
@@ -245,6 +245,29 @@ render threads. The experimental store still needs single-writer coordination,
 ID allocation, undo and recovery. There is no app compositor or stroke
 readback integration, JNI, Android GPU/lifecycle tests, or independent-cel UI.
 Do not use this path for user artwork yet.
+
+## Experimental serial-based cel publication
+
+`animation/cel_vulkan_publication.h` provides a bounded, standalone publisher
+for a single ordered GPU queue. A renderer takes a scoped recording lock before
+borrowing the active image set and reports a strictly increasing serial after
+a successful submission. Publishing swaps in the new set without destroying the
+old one; up to three old sets are retained until the caller certifies through
+`collectCompleted` that their last-use serial has finished. If the queue is full,
+publication fails without changing the current set. If a borrowed set is
+released without reporting or explicitly discarding its use, publication and
+collection fail closed until the caller verifies queue idle and recovers.
+
+The serials are **caller-supplied assertions**, not Vulkan fences: every reader
+must use this owner, completion must be backed by real fence status on the same
+ordered queue, and other GPU/GLES queues need separate synchronization. The
+caller must stop users, wait for all relevant GPU work and explicitly call
+`shutdownAfterQueueIdle` before destroying the owner or device. If shutdown is
+forgotten, non-vacant image owners are intentionally leaked rather than freed
+while potentially in flight. Mock tests exercise retirement bounds, completion
+ordering, unresolved borrows and recovery; software Vulkan tests exercise real
+images with a simulated serial owner. It is not connected to the Android app,
+renderer thread, canvas, or actual lifecycle and interop-fence management.
 
 ## Experimental cel view compositing test
 

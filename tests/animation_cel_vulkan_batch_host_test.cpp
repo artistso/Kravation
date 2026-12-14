@@ -1,5 +1,6 @@
 #include "animation/cel_vulkan_batch.h"
 #include "animation/cel_vulkan_sink.h"
+#include "animation/cel_vulkan_publication.h"
 #include "layers/tile_types.h"
 #include <cassert>
 #include <cstdint>
@@ -186,6 +187,57 @@ int main() {
         assert(publisher.current.cel == 11 && images == 2 && !publisher.retired.vacant());
         // In a real renderer, this reset is permitted only after old readers finish.
         publisher.retired.reset(); publisher.visible.reset();
+    }
+    clean();
+    {
+        CelVulkanPublication publication;
+        std::mutex queueMutex;
+        CelUploadInfo info{1, 0, 100, 256, 256, 1};
+        auto install = [&]() {
+            CelVulkanTileSink sink(physical, device, 0, queue, queueMutex, 8 * TILE_BYTE_SIZE, publication);
+            return sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish();
+        };
+        assert(install() && images == 1);
+        {
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.info().cel == 100 && use.submitted(1));
+        }
+        info.cel = 101; info.frame = 1; assert(install() && images == 2);
+        assert(publication.collectCompleted(0) && images == 2); // old GPU reader remains in flight
+        {
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.info().cel == 101 && use.submitted(2));
+        }
+        info.cel = 102; info.frame = 2; assert(install() && images == 3);
+        {
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.info().cel == 102 && use.submitted(3));
+        }
+        info.cel = 103; info.frame = 3; assert(install() && images == 4);
+        info.cel = 104; info.frame = 4; assert(!install() && images == 4); // bounded retirement queue
+        {
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.info().cel == 103); use.discard();
+        }
+        assert(publication.collectCompleted(1) && images == 3);
+        assert(!publication.collectCompleted(0)); // completion cannot go backwards
+        assert(install() && images == 4);
+        {
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.info().cel == 104);
+            assert(!use.submitted(2)); // invalid serial: unresolved borrow is unsafe
+        }
+        assert(publication.unsafe());
+        assert(!publication.collectCompleted(3));
+        info.cel = 105; info.frame = 5; assert(!install());
+        publication.recoverAfterQueueIdle(); // test has no outstanding GPU work
+        assert(!publication.unsafe() && images == 1);
+        {
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.info().cel == 104); use.discard();
+        }
+        publication.shutdownAfterQueueIdle();
+        assert(images == 0 && !install());
     }
     clean();
     std::cout << "animation Vulkan batch failure/lifetime tests passed\n";
