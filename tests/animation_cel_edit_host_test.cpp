@@ -31,6 +31,10 @@ int main() {
     assert(commitCelProject(root, p) == CommitResult::Committed);
     auto edit = CelEditSession::open(root);
     assert(edit && edit->usable());
+    assert(!edit->createExposedCel(999, 0, 77));
+    assert(!edit->createExposedCel(1, 120, 77));
+    assert(!edit->createExposedCel(1, 0, 77, 999));
+    assert(edit->index().cels.empty() && edit->index().tracks[0].exposures.empty());
     assert(edit->createCel(10) && !edit->createCel(10) && !edit->createCel(0));
     assert(!edit->setTile(10, 2, 0, 1, a) && !edit->setTile(10, 0, 0, 0, a));
     assert(!edit->setTile(10, 0, 0, 1, {1, 2, 3}));

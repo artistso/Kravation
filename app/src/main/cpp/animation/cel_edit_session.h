@@ -62,6 +62,28 @@ public:
         return replaceIfEncodable(std::move(next));
     }
 
+    // Create a cel and expose it in one metadata operation. A zero source makes
+    // an empty cel; a nonzero source shares immutable tile blobs initially.
+    // Replacing one frame of a hold does not alter the other exposed frames.
+    // On failure neither the new cel nor the exposure becomes visible.
+    bool createExposedCel(TrackId trackId, Frame frame, CelId destination, CelId source = kBlankCel) {
+        if (!usable_ || !destination || findCel(destination) || index_.cels.size() >= kMaxAnimationCels ||
+            frame < 0 || frame >= index_.settings.frameCount) return false;
+        const StoredCel* original = source ? findCel(source) : nullptr;
+        if (source && !original) return false;
+        ProjectIndex next = index_;
+        auto track = std::find_if(next.tracks.begin(), next.tracks.end(),
+            [trackId](const StoredTrack& t) { return t.id == trackId; });
+        if (track == next.tracks.end()) return false;
+        ExposureTrack timing;
+        if (!timing.loadExposures(track->exposures) || !timing.setExposure(frame, 1, destination)) return false;
+        track->exposures = timing.exposures();
+        StoredCel created = original ? *original : StoredCel{};
+        created.id = destination;
+        next.cels.push_back(std::move(created));
+        return replaceIfEncodable(std::move(next));
+    }
+
     // Stages one complete LZ4-compressed RGBA16F tile. blobId must be unique
     // or refer to identical already-stored bytes. No GPU pixels cross JNI here.
     // Memory is bounded, and failure leaves index and staged blobs unchanged.

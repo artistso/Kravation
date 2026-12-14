@@ -130,6 +130,30 @@ Vulkan upload/readback, process-kill, power-loss or real-device tests have been
 performed. **No app code calls this editor**: there is still no independent-cel
 creation, drawing, switching or UI. Do not put user artwork in it yet.
 
+## Experimental save-before-switch controller
+
+`animation/cel_workspace_session.h` is a **host-tested, offline controller**
+for one active track/frame in an existing experimental cel project. It is not
+wired to JNI, GPU rendering, stylus input or the app UI. Switching verifies the
+destination's sparse tiles and saves staged changes before changing the active
+frame. A failed save, stale-index conflict, or invalid/corrupt destination keeps
+the selection and unsaved data in memory; an uncertain-durability result freezes
+the editor and requires reconciliation. A blank frame is distinct from an empty
+cel. Creating a blank cel or duplicating the active cel replaces only the current
+frame's exposure atomically in memory. Duplicated tiles are shared until edited,
+while editing a held cel without duplicating changes all its exposures.
+
+The controller is synchronous, thread-confined and single-writer; it has no
+locks, worker, undo, automatic ID allocation, GPU upload/readback or crash
+recovery. An unchanged session does not detect external edits. Its checks do not
+close the existing index check/commit race. Callers must coordinate all other
+writers, gallery operations and export, and must use unique cel and blob IDs.
+Staged work exists only in memory until a successful save; process death can
+lose it. Host tests exercise copy-on-write, held frames, blank cels, save/reopen,
+failed saves, corrupt targets and stale sessions. Real-device Android, filesystem
+failure injection and renderer integration remain outstanding. Do not use it
+for user artwork yet.
+
 ## Archive compatibility and safety
 
 A v1 archive contains the painting manifest, recognized painting tiles, optional
