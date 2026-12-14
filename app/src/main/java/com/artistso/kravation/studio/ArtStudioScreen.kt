@@ -68,6 +68,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Slider
@@ -85,6 +86,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -171,6 +173,8 @@ fun ArtStudioScreen(
     var redoCount by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
     var retiring by remember { mutableStateOf(false) }
+    var exportingFrame by remember { mutableStateOf(false) }
+    var pendingFrameExport by rememberSaveable(project.directory.absolutePath) { mutableIntStateOf(0) }
     var flipbookOpen by remember { mutableStateOf(false) }
     var flipbookPlaying by remember { mutableStateOf(false) }
     var flipbookOnion by remember { mutableStateOf(false) }
@@ -293,9 +297,9 @@ fun ArtStudioScreen(
         }
     }
 
-    BackHandler(enabled = retiring || ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded || flipbookOpen) {
+    BackHandler(enabled = retiring || exportingFrame || ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded || flipbookOpen) {
         when {
-            retiring -> Unit
+            retiring || exportingFrame -> Unit
             ui.debugOpen -> ui = ui.copy(debugOpen = false)
             ui.effectActive -> closeEffectSession(commit = false)
             ui.popover != null -> ui = ui.copy(popover = null)
@@ -339,8 +343,31 @@ fun ArtStudioScreen(
         }
     }
 
+    val exportFlipbookFrame = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
+        val frameId = pendingFrameExport
+        pendingFrameExport = 0
+        if (uri == null || frameId <= 0) return@rememberLauncherForActivityResult
+        val view = canvasView
+        if (view == null || !view.beginFlipbookFrameExport()) {
+            notice = "Canvas busy"
+            return@rememberLauncherForActivityResult
+        }
+        exportingFrame = true
+        scope.launch {
+            try {
+                if (!writeFlipbookFramePng(context, nativeBridge, project.directory.absolutePath, frameId, uri)) {
+                    notice = "Frame export failed"
+                    KravationDebugger.log(DiagnosticLogBuffer.Level.ERROR, "Storage", "Flipbook frame export failed")
+                } else notice = null
+            } finally {
+                view.endFlipbookFrameExport()
+                exportingFrame = false
+            }
+        }
+    }
+
     fun leave() {
-        if (retiring) return
+        if (retiring || exportingFrame) return
         stopFlipbookPlayback()
         if (ui.effectActive) closeEffectSession(commit = false)
         val webp = encodeThumbnail(nativeBridge)
@@ -876,6 +903,17 @@ fun ArtStudioScreen(
                         }
                     }
                 },
+                onExportFrame = {
+                    stopFlipbookPlayback()
+                    val frames = flipbookFrames(layers)
+                    val index = frames.indexOfFirst { it.selected }
+                    if (canvasView?.canExportFlipbookFrame() != true || index < 0) notice = "Canvas busy"
+                    else {
+                        pendingFrameExport = frames[index].id
+                        val number = (index + 1).toString().padStart(3, '0')
+                        exportFlipbookFrame.launch("${project.manifest.title}-frame-$number.png")
+                    }
+                },
                 onClose = { closeFlipbook() },
             )
         }
@@ -883,6 +921,17 @@ fun ArtStudioScreen(
             DebugOverlay(nativeBridge = nativeBridge, onClose = { ui = ui.copy(debugOpen = false) }, modifier = Modifier.align(Alignment.BottomStart))
         }
         if (retiring) Box(Modifier.fillMaxSize().pointerInteropFilter { true })
+        if (exportingFrame) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .35f)).pointerInteropFilter { true },
+                contentAlignment = Alignment.Center) {
+                Column(Modifier.clip(HivePanelShape).background(HivePanelBrush).border(1.dp, HiveLine, HivePanelShape)
+                    .padding(horizontal = 22.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(color = HiveGold, modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                    Text("EXPORTING FRAME", color = HiveText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }
 
@@ -1193,6 +1242,23 @@ private fun encodeThumbnail(bridge: NativeRendererBridge): ByteArray? {
     bitmap.compress(format, 82, stream)
     bitmap.recycle()
     return stream.toByteArray()
+}
+
+private suspend fun writeFlipbookFramePng(
+    context: android.content.Context, bridge: NativeRendererBridge, directory: String, frameId: Int, uri: Uri,
+): Boolean = withContext(Dispatchers.IO) {
+    runCatching {
+        val cache = File.createTempFile("kravation-frame-", ".png", context.cacheDir)
+        try {
+            if (!bridge.exportFlipbookFramePng(frameId, directory, cache.absolutePath)) false
+            else context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                cache.inputStream().use { it.copyTo(out) }
+                true
+            } ?: false
+        } finally {
+            cache.delete()
+        }
+    }.getOrDefault(false)
 }
 
 private suspend fun writePng(context: android.content.Context, bridge: NativeRendererBridge, uri: Uri): Boolean {

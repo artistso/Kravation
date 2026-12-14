@@ -77,6 +77,10 @@ public:
     // Straight RGBA8. `edge` is the long side of a letterboxed preview; 0 writes the full canvas.
     std::vector<uint8_t> renderRgba(int edge) const;
     bool exportPng(const std::string& pngPath) const;
+    // Isolated layer-backed frame, transparent straight RGBA8. Caller must
+    // quiesce writers; missing or corrupt referenced tiles fail the whole export.
+    std::vector<uint8_t> renderFlipbookFrameRgba(uint32_t layerId) const;
+    bool exportFlipbookFramePng(uint32_t layerId, const std::string& pngPath) const;
 
     // One canvas pixel, linear premultiplied. False when the document has no canvas.
     bool sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const;

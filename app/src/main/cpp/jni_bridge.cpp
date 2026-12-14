@@ -1274,6 +1274,20 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportPng(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportFlipbookFramePng(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jint layerId, jstring directory, jstring dest
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    if (!ctx || layerId <= 0 || directory == nullptr || dest == nullptr) return JNI_FALSE;
+    const std::string expectedDirectory = jstringToUtf(env, directory);
+    const std::string path = jstringToUtf(env, dest);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
+        ctx->document.isEffectSessionActive()) return JNI_FALSE;
+    return ctx->document.exportFlipbookFramePng(static_cast<uint32_t>(layerId), expectedDirectory, path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportDirectory(
     JNIEnv* env, jobject /*thiz*/, jlong /*handle*/, jstring directory, jstring dest
 ) {

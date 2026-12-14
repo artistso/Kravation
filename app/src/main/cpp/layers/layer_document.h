@@ -78,6 +78,7 @@ public:
     bool retireDocument(const uint8_t* thumbnail, size_t thumbnailBytes);
     bool exportArtdoc(const std::string& zipPath);
     bool exportPng(const std::string& pngPath);
+    bool exportFlipbookFramePng(uint32_t layerId, const std::string& expectedDirectory, const std::string& pngPath);
     std::string manifestJson() const;
     std::vector<uint8_t> renderPreviewRgba(int edge) const;
     bool sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const;

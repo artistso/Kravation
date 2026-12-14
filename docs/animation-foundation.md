@@ -176,7 +176,14 @@ late requests skip obsolete frames rather than building a backlog. Playback is
 not audio-synchronized, display-vsync scheduled, or an animation export. This
 is a limited prototype, **not** the separate cel store or a professional
 animation timeline: it has no holds, independent tracks, audio, camera,
-animation/video export or per-frame PNG export. The optional Onion control
+animation/video export. **Frame PNG** exports the currently selected layer as a
+full-canvas transparent PNG. It includes the layer opacity but not the paper,
+onion overlay, masks, clipping, or blend mode. Output is 8-bit using the
+existing sRGB transfer function, without embedded color-profile metadata or
+gamut conversion. It rejects missing/corrupt tiles,
+wrong projects/frames and failed pending saves. The PNG is prepared in private
+cache first; copying to a document provider can still fail or leave a partial
+destination, and no frame-sequence export is implemented. The optional Onion control
 shows the immediately preceding frame behind the current one at 25% of its
 layer opacity; it remains visible during playback until turned off. It is a
 transient compositor preview, not saved artwork, and respects neither layer masks
@@ -189,8 +196,9 @@ mixture of frames. Frame previews use normal blend mode without clipping or
 layer masks; layer opacity remains in effect. The picker, effects and layer
 panels are unavailable while open. Painting undo remains shared across layers.
 
-The mode has host tests for ordering, composition isolation and layer archive
-round-trips, plus an Android build, but Vulkan rendering, stylus input and
-playback have not been device-verified by the agent. The intended scalable
+The mode has host tests for ordering, composition isolation, transparent frame
+PNG pixels and layer archive round-trips, plus an Android build. A user reported
+that onion skin displayed correctly on a Samsung SM-X828U; PNG export, Vulkan
+lifecycle, stylus input and playback have not been device-verified by the agent. The intended scalable
 cel-backed architecture remains the goal, not a promise that this prototype's
 layer representation will be its final format.

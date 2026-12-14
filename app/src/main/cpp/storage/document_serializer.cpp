@@ -1493,6 +1493,70 @@ std::vector<uint8_t> DocumentSerializer::renderRgba(int edge) const {
     return rgba;
 }
 
+std::vector<uint8_t> DocumentSerializer::renderFlipbookFrameRgba(uint32_t layerId) const {
+    if (!isOpen() || layerId == 0) return {};
+    const DocumentManifest snapshot = manifest();
+    if (snapshot.width == 0 || snapshot.height == 0 || snapshot.width > 16384 || snapshot.height > 16384 ||
+        ((snapshot.width + TILE_SIZE - 1) / TILE_SIZE) * ((snapshot.height + TILE_SIZE - 1) / TILE_SIZE) > 96) return {};
+    const auto layer = std::find_if(snapshot.layers.begin(), snapshot.layers.end(),
+        [layerId](const LayerRecord& item) { return item.id == layerId; });
+    if (layer == snapshot.layers.end() || !std::isfinite(layer->opacity)) return {};
+    const float opacity = std::clamp(layer->opacity, 0.f, 1.f);
+    const int width = static_cast<int>(snapshot.width);
+    const int height = static_cast<int>(snapshot.height);
+    std::vector<uint8_t> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0);
+    for (const TileCoord coord : layer->activeTiles) {
+        if (coord.tx < 0 || coord.ty < 0 ||
+            static_cast<uint32_t>(coord.tx) >= (snapshot.width + TILE_SIZE - 1) / TILE_SIZE ||
+            static_cast<uint32_t>(coord.ty) >= (snapshot.height + TILE_SIZE - 1) / TILE_SIZE) return {};
+        std::vector<char> lz4;
+        std::vector<uint8_t> raw(TILE_BYTE_SIZE);
+        if (!readTileLz4(layerId, coord.tx, coord.ty, lz4) ||
+            !UndoRedoManager::decompressTileRaw(lz4, raw.data())) return {};
+        const int x0 = coord.tx * static_cast<int>(TILE_SIZE);
+        const int y0 = coord.ty * static_cast<int>(TILE_SIZE);
+        const int copyWidth = std::min<int>(TILE_SIZE, width - x0);
+        const int copyHeight = std::min<int>(TILE_SIZE, height - y0);
+        for (int y = 0; y < copyHeight; ++y) {
+            for (int x = 0; x < copyWidth; ++x) {
+                Premul pixel = loadTilePixel(raw.data(), x, y);
+                if (!std::isfinite(pixel.r) || !std::isfinite(pixel.g) ||
+                    !std::isfinite(pixel.b) || !std::isfinite(pixel.a)) return {};
+                pixel.r *= opacity; pixel.g *= opacity; pixel.b *= opacity; pixel.a *= opacity;
+                writeStraight(rgba, width, x0 + x, y0 + y, pixel);
+            }
+        }
+    }
+    return rgba;
+}
+
+bool DocumentSerializer::exportFlipbookFramePng(uint32_t layerId, const std::string& pngPath) const {
+    // Never let an export destination overwrite project data, even if a
+    // caller accidentally supplies a project path rather than its cache file.
+    if (pngPath.empty() || !isOpen()) return false;
+    std::error_code ec;
+    const fs::path root = fs::weakly_canonical(directory(), ec);
+    if (ec || root.empty()) return false;
+    const fs::path output = fs::weakly_canonical(pngPath, ec);
+    if (ec || output.empty()) return false;
+    auto rootPart = root.begin();
+    auto outputPart = output.begin();
+    while (rootPart != root.end() && outputPart != output.end() && *rootPart == *outputPart) {
+        ++rootPart; ++outputPart;
+    }
+    if (rootPart == root.end()) return false;
+    const DocumentManifest snapshot = manifest();
+    std::vector<uint8_t> rgba = renderFlipbookFrameRgba(layerId);
+    if (rgba.empty()) return false;
+    size_t pngSize = 0;
+    void* png = tdefl_write_image_to_png_file_in_memory(
+        rgba.data(), static_cast<int>(snapshot.width), static_cast<int>(snapshot.height), 4, &pngSize);
+    if (png == nullptr || pngSize == 0) { if (png != nullptr) mz_free(png); return false; }
+    const bool wrote = atomicWrite(fs::path(pngPath), png, pngSize);
+    mz_free(png);
+    return wrote;
+}
+
 bool DocumentSerializer::exportPng(const std::string& pngPath) const {
     const DocumentManifest snapshot = manifest();
     std::vector<uint8_t> rgba = renderRgba(0);

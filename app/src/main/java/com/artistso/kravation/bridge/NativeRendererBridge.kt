@@ -65,6 +65,9 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    // Export runs off the main thread; keep destruction from freeing its native
+    // context between reading the handle and returning from JNI.
+    private val frameExportLifetimeLock = Any()
     private var nativeHandle: Long = nativeCreateEngine(assetManager)
 
     // Pre-allocated direct off-heap buffer used exclusively on the GL callback thread (zero GC)
@@ -341,6 +344,12 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return h != 0L && nativeExportArtdoc(h, destPath)
     }
 
+    fun exportFlipbookFramePng(layerId: Int, directory: String, destPath: String): Boolean =
+        synchronized(frameExportLifetimeLock) {
+            val h = nativeHandle
+            h != 0L && nativeExportFlipbookFramePng(h, layerId, directory, destPath)
+        }
+
     fun exportPng(destPath: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeExportPng(h, destPath)
@@ -414,10 +423,12 @@ class NativeRendererBridge(assetManager: AssetManager) {
     }
 
     fun releaseEngine() {
-        val h = nativeHandle
-        if (h != 0L) {
-            nativeHandle = 0L
-            nativeDestroyEngine(h)
+        synchronized(frameExportLifetimeLock) {
+            val h = nativeHandle
+            if (h != 0L) {
+                nativeHandle = 0L
+                nativeDestroyEngine(h)
+            }
         }
     }
 
@@ -607,6 +618,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeManifestJson(handle: Long): String
     private external fun nativeExportArtdoc(handle: Long, destPath: String): Boolean
     private external fun nativeExportPng(handle: Long, destPath: String): Boolean
+    private external fun nativeExportFlipbookFramePng(handle: Long, layerId: Int, directory: String, destPath: String): Boolean
     private external fun nativeExportDirectory(handle: Long, directory: String, destPath: String): Boolean
     private external fun nativeImportArtdoc(handle: Long, zipPath: String, destDirectory: String): Boolean
     private external fun nativeBeginImageImport(

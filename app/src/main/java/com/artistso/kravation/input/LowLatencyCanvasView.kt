@@ -322,6 +322,7 @@ class LowLatencyCanvasView(
     private var retiringDocument = false
     private var changingFlipbook = false
     private var flipbookPlaying = false
+    private var exportingFlipbookFrame = false
     private val flipbookPlaybackGate = FlipbookPlaybackGate()
 
     fun setFlipbookPlaying(playing: Boolean): Boolean {
@@ -349,6 +350,18 @@ class LowLatencyCanvasView(
         }
         renderer.renderMultiBufferedLayer(emptyBatchList)
     }
+
+    fun canExportFlipbookFrame(): Boolean =
+        frontBufferedRenderer != null && !retiringDocument && !changingFlipbook && !flipbookPlaying &&
+            !exportingFlipbookFrame && !isDrawingStroke && !isLiquifyDragging && !fingerCandidate
+
+    fun beginFlipbookFrameExport(): Boolean {
+        if (!canExportFlipbookFrame()) return false
+        exportingFlipbookFrame = true
+        return true
+    }
+
+    fun endFlipbookFrameExport() { exportingFlipbookFrame = false }
 
     fun addFlipbookLayer(onComplete: (Int) -> Unit) {
         val renderer = frontBufferedRenderer
@@ -706,7 +719,7 @@ class LowLatencyCanvasView(
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (retiringDocument || changingFlipbook || flipbookPlaying) return true
+        if (retiringDocument || changingFlipbook || flipbookPlaying || exportingFlipbookFrame) return true
         val renderer = frontBufferedRenderer ?: return false
         val isHardwarePalmCanceled =
             event.actionMasked == MotionEvent.ACTION_CANCEL ||

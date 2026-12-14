@@ -1997,6 +1997,14 @@ bool LayerDocument::exportPng(const std::string& pngPath) {
     return store_.exportPng(pngPath);
 }
 
+bool LayerDocument::exportFlipbookFramePng(uint32_t layerId, const std::string& expectedDirectory, const std::string& pngPath) {
+    if (!store_.isOpen() || expectedDirectory.empty() || store_.directory() != expectedDirectory ||
+        layerId == 0 || flipbookLayer_ != layerId) return false;
+    waitForWorkerIdle();
+    if (!store_.flush()) return false;
+    return store_.exportFlipbookFramePng(layerId, pngPath);
+}
+
 std::string LayerDocument::manifestJson() const {
     if (!store_.isOpen()) return {};
     return store_.manifestJson();

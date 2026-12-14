@@ -263,6 +263,97 @@ void testJournalFailureAndRetry() {
     std::error_code ec; fs::remove_all(root, ec);
 }
 
+void testFlipbookFramePng() {
+    char dir[] = "/tmp/kravation-frame-XXXXXX";
+    expect(mkdtemp(dir) != nullptr, "frame export directory created");
+    const fs::path base(dir), root = base / "project", output = base / "frame.png";
+    DocumentManifest manifest;
+    manifest.width = 300; manifest.height = 260; manifest.backgroundColor = "#FFFFFF";
+    LayerRecord first; first.id = 1; first.name = "Previous";
+    LayerRecord frame; frame.id = 2; frame.name = "Frame"; frame.visible = false;
+    frame.opacity = .5f; frame.blendMode = BlendMode::Multiply; frame.maskLayerId = 1;
+    LayerRecord empty; empty.id = 3; empty.name = "Blank";
+    manifest.layers = {first, frame, empty};
+    DocumentSerializer store;
+    expect(store.create(root.string(), manifest), "frame export project created");
+    const auto red = UndoRedoManager::compressTileRaw(solidTile(1.f, 0.f, 0.f, 1.f).data());
+    const auto green = UndoRedoManager::compressTileRaw(solidTile(0.f, 1.f, 0.f, 1.f).data());
+    store.putTileLz4(1, 0, 0, red);
+    store.putTileLz4(2, 1, 1, green);
+    expect(store.flush(), "frame export source saves");
+    const auto rgba = store.renderFlipbookFrameRgba(2);
+    expect(rgba.size() == 300u * 260u * 4u, "frame has full canvas dimensions");
+    if (rgba.size() == 300u * 260u * 4u) {
+        expect(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 0,
+            "paper and previous frame remain transparent");
+        const size_t p = (256u * 300u + 256u) * 4u;
+        expect(rgba[p] == 0 && rgba[p + 1] == 255 && rgba[p + 2] == 0 &&
+            (rgba[p + 3] == 127 || rgba[p + 3] == 128),
+            "hidden current frame exported straight alpha with opacity, ignoring mask and blend");
+        const size_t end = (259u * 300u + 299u) * 4u;
+        expect(rgba[end + 1] == 255 && rgba[end + 3] >= 127, "edge tile is clipped to canvas");
+    }
+    const auto blank = store.renderFlipbookFrameRgba(3);
+    expect(blank.size() == 300u * 260u * 4u &&
+        std::all_of(blank.begin(), blank.end(), [](uint8_t c) { return c == 0; }),
+        "blank frame exports transparent pixels");
+    expect(store.renderFlipbookFrameRgba(99).empty(), "unknown frame rejected");
+    expect(!store.exportFlipbookFramePng(2, (root / "manifest.json").string()), "export cannot overwrite project");
+    expect(store.exportFlipbookFramePng(2, output.string()), "frame PNG exported");
+    std::ifstream in(output, std::ios::binary);
+    const std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+    expect(png.size() > 57 && std::equal(std::begin(signature), std::end(signature), png.begin()), "PNG signature");
+    if (png.size() > 57) {
+        auto u32 = [&](size_t off) -> uint32_t {
+            return (uint32_t(png[off]) << 24) | (uint32_t(png[off + 1]) << 16) |
+                   (uint32_t(png[off + 2]) << 8) | uint32_t(png[off + 3]);
+        };
+        expect(u32(16) == 300 && u32(20) == 260 && png[24] == 8 && png[25] == 6, "PNG RGBA dimensions and depth");
+        const uint32_t idatSize = u32(33);
+        expect(size_t(idatSize) + 57 == png.size(), "PNG IDAT size bounded");
+        if (size_t(idatSize) + 57 == png.size()) {
+            std::vector<uint8_t> scanlines((300u * 4u + 1u) * 260u);
+            mz_ulong n = static_cast<mz_ulong>(scanlines.size());
+            expect(mz_uncompress(scanlines.data(), &n, png.data() + 41, idatSize) == MZ_OK && n == scanlines.size(), "PNG data decompresses");
+            if (n == scanlines.size() && rgba.size() == 300u * 260u * 4u) {
+                for (size_t y = 0; y < 260u; ++y) {
+                    const size_t start = y * (300u * 4u + 1u);
+                    expect(scanlines[start] == 0 && std::equal(rgba.begin() + y * 1200u, rgba.begin() + (y + 1) * 1200u,
+                        scanlines.begin() + start + 1), "PNG scanline matches rendered frame");
+                }
+            }
+        }
+    }
+    const auto original = store.manifest();
+    expect(original.layers.size() == 3 && !original.layers[1].visible && original.layers[1].opacity == .5f,
+        "frame export leaves layer metadata untouched");
+    store.putTileLz4(2, 0, 0, std::vector<char>{1, 2, 3});
+    expect(store.flush(), "corrupt tile fixture saved");
+    expect(store.renderFlipbookFrameRgba(2).empty(), "corrupt active tile fails the entire render");
+    expect(!store.exportFlipbookFramePng(2, output.string()), "corrupt frame export is rejected");
+    std::ifstream after(output, std::ios::binary);
+    const std::vector<uint8_t> preserved((std::istreambuf_iterator<char>(after)), std::istreambuf_iterator<char>());
+    expect(preserved == png, "failed export preserves the previous PNG");
+    store.putTileLz4(2, 0, 0, green);
+    expect(store.flush(), "missing tile fixture saved");
+    std::error_code removeError;
+    fs::remove(root / "tiles/L2_0_0.lz4", removeError);
+    expect(!removeError && store.renderFlipbookFrameRgba(2).empty(), "missing active tile fails frame export");
+    auto nonfinite = solidTile(0.f, 0.f, 0.f, 1.f);
+    const uint16_t infinity = 0x7c00;
+    std::memcpy(nonfinite.data(), &infinity, sizeof(infinity));
+    store.putTileLz4(2, 0, 0, UndoRedoManager::compressTileRaw(nonfinite.data()));
+    expect(store.flush() && store.renderFlipbookFrameRgba(2).empty(), "non-finite pixel fails frame export");
+    auto tooLarge = store.manifest();
+    tooLarge.width = 4096; tooLarge.height = 4096;
+    store.setManifestMeta(tooLarge);
+    expect(store.renderFlipbookFrameRgba(2).empty(), "frame export enforces canvas tile limit");
+    store.close();
+    expect(store.renderFlipbookFrameRgba(2).empty(), "closed project cannot export a frame");
+    std::error_code ec; fs::remove_all(base, ec);
+}
+
 void testLayerFlipbookArchive() {
     char path[] = "/tmp/kravation-flipbook-XXXXXX";
     expect(mkdtemp(path) != nullptr, "flipbook archive fixture exists");
@@ -467,6 +558,7 @@ int main() {
     testJournalFailureAndRetry();
     testAnimationArchive();
     testLayerFlipbookArchive();
+    testFlipbookFramePng();
     testPreviewAndImageImport();
     testMaskedSampleUsesMaskAlpha();
     if (gFailures != 0) {
