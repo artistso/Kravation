@@ -393,6 +393,18 @@ import failure, Vulkan fence wait/export errors, EGL wait/import failure, device
 loss, resource lifetime and propagation to the owner need separate handling and
 Android failure-injection tests before real cel artwork is entrusted to this path.
 
+## Shared live stroke command path
+
+The live painting renderer and the offscreen cel integration test now call the
+same `recordStrokeCommit` function to bind and dispatch the production stroke
+shader. The helper checks arguments and the shader's 28-byte push-constant layout;
+the caller still supplies descriptors, image transitions, interop synchronization,
+submission and resource lifetime. A mock test checks command order and rejection;
+the software-Vulkan test applies normal paint, alpha lock and erasing, then saves,
+reopens and verifies the cel pixels. This reduces test/renderer divergence but
+does not connect the live canvas, renderer-owned images or GLES input to cel storage.
+Device testing and the remaining save, lifecycle and failure contracts still apply.
+
 ## First cel drawing slice: offscreen integration test
 
 A software-Vulkan integration test creates an independent empty cel and private
@@ -400,7 +412,7 @@ RGBA16F image, applies the **production `stroke_commit.comp` shader** to a
 synthetic premultiplied stroke, reads the result back after a fence, stages and
 saves it, reopens the cel, uploads it again and checks every pixel. Host tests
 also force a blob collision to exercise failed-save retention and retry. This tests the real
-stroke blending shader, storage and Vulkan transfers together, but the stroke
+stroke blending command and shader, storage and Vulkan transfers together, but the stroke
 is synthesized: no stylus input, GLES surface, live Android document or
 front-buffer synchronization participates. It is not an in-app drawing mode.
 

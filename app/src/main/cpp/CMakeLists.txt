@@ -20,6 +20,7 @@ add_library(artengine_native SHARED
     interop/ahb_interop.cpp
     gles/gles_stroke_renderer.cpp
     layers/vulkan_tile_pool.cpp
+    layers/stroke_commit_commands.cpp
     layers/layer_document.cpp
     layers/layer_effects.cpp
     storage/document_serializer.cpp

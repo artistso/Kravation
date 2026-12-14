@@ -7,6 +7,7 @@
 #include "animation/cel_workspace_session.h"
 #include "animation/cel_gpu_workspace.h"
 #include "layers/tile_types.h"
+#include "layers/stroke_commit_commands.h"
 #include "core/vulkan_queue_sync.h"
 #include <vulkan/vulkan.h>
 #include <cassert>
@@ -408,9 +409,7 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     VkDescriptorSetLayoutCreateInfo li{}; li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     li.bindingCount = 2; li.pBindings = bindings;
     VkDescriptorSetLayout layout{}; assert(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout) == VK_SUCCESS);
-    struct Push { std::int32_t x, y, width, height; std::uint32_t alphaLock; float opacity; std::uint32_t eraser; };
-    static_assert(sizeof(Push) == 28);
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StrokeCommitPush)};
     VkPipelineLayoutCreateInfo pli{}; pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pli.setLayoutCount = 1; pli.pSetLayouts = &layout; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &range;
     VkPipelineLayout pipelineLayout{}; assert(vkCreatePipelineLayout(device, &pli, nullptr, &pipelineLayout) == VK_SUCCESS);
@@ -450,11 +449,21 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
-    Push push{0, 0, 256, 256, 0, 1.f, 0};
-    vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(cmd, 32, 32, 1);
+    StrokeCommitPush push{0, 0, 256, 256, 0, 1.f, 0};
+    assert(recordStrokeCommit(cmd, pipeline, pipelineLayout, set, push));
+    // Exercise the same command path for alpha-locked paint and erasing. A
+    // compute dependency is required between the three writes to this tile.
+    VkMemoryBarrier between{}; between.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    between.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    between.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 1, &between, 0, nullptr, 0, nullptr);
+    push.alphaLock = 1;
+    assert(recordStrokeCommit(cmd, pipeline, pipelineLayout, set, push));
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 1, &between, 0, nullptr, 0, nullptr);
+    push.alphaLock = 0; push.eraser = 1;
+    assert(recordStrokeCommit(cmd, pipeline, pipelineLayout, set, push));
     assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
     VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
@@ -472,7 +481,12 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(!readback.pixels(0, pixels) && readback.submit(queue) == VK_SUCCESS);
     assert(!readback.pixels(0, pixels)); // until completion is observed
     assert(readback.wait(UINT64_MAX) == VK_SUCCESS && readback.pixels(0, pixels));
-    assert(std::memcmp(pixels, stroke.data(), TILE_BYTE_SIZE) == 0);
+    // 0.5 paint -> 0.625 with alpha lock -> 0.3125 after erasing.
+    auto expected = stroke;
+    for (std::size_t i = 0; i < expected.size(); i += 8) {
+        if (expected[i + 7]) { expected[i + 1] = 0x35; expected[i + 7] = 0x35; }
+    }
+    assert(std::memcmp(pixels, expected.data(), TILE_BYTE_SIZE) == 0);
     assert(work->completeReadback(snapshot, {{0, 0, 123, pixels, TILE_BYTE_SIZE}}));
     assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
     work.reset(); cel.reset(); strokeImage.reset();
@@ -481,7 +495,7 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     CelVulkanTileSink sink(physical, device, family, queue, mutex, budget, publisher);
     assert(reopened->switchWithPreparedTiles(1, 0, sink) == SwitchResult::Switched);
     assert(publisher.info.cel == 10 && publisher.visible.size() == 1);
-    verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, stroke.data());
+    verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, expected.data());
     publisher.visible.reset(); reopened.reset();
     vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkDestroyDescriptorPool(device, descriptors, nullptr); vkDestroyPipeline(device, pipeline, nullptr);

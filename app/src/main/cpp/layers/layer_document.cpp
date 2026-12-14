@@ -1,6 +1,7 @@
 #include "layers/layer_document.h"
 #include "layers/flipbook_preview.h"
 #include "layers/flipbook_sequence_guard.h"
+#include "layers/stroke_commit_commands.h"
 
 #include "core/vulkan_context.h"
 #include "diag/diag_android.h"
@@ -48,16 +49,6 @@ static_assert(offsetof(GpuCompositeBlob, background) == 16, "blob header padding
 static_assert(offsetof(GpuCompositeBlob, layers) == 32, "blob layer offset");
 static_assert(sizeof(GpuCompositeBlob) == 32 + kBlobLayerCap * 32, "blob size");
 
-struct CommitPush {
-    int32_t originX;
-    int32_t originY;
-    int32_t canvasW;
-    int32_t canvasH;
-    uint32_t alphaLock;
-    float opacity;
-    uint32_t eraser;
-};
-static_assert(sizeof(CommitPush) == 28, "CommitPush must match stroke_commit.comp");
 
 struct CompositePush {
     uint32_t blobIndex;
@@ -525,7 +516,7 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
     if (vkCreateDescriptorSetLayout(device, &commitSetInfo, nullptr, &commitLayout_) != VK_SUCCESS) {
         return false;
     }
-    VkPushConstantRange commitPush = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CommitPush)};
+    VkPushConstantRange commitPush = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StrokeCommitPush)};
     VkPipelineLayoutCreateInfo commitLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
@@ -1480,7 +1471,6 @@ int LayerDocument::commitStroke(
                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, commitPipe_);
         for (const PlannedTile& item : batch) {
             VkDescriptorSet set = allocateSet(commitLayout_);
             if (set == VK_NULL_HANDLE) {
@@ -1494,8 +1484,7 @@ int LayerDocument::commitStroke(
             writes[1] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
                          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &strokeInfo};
             vkUpdateDescriptorSets(vk.device, 2, writes, 0, nullptr);
-            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, commitPipeLayout_, 0, 1, &set, 0, nullptr);
-            CommitPush push{
+            StrokeCommitPush push{
                 item.coord.tx * static_cast<int32_t>(TILE_SIZE),
                 item.coord.ty * static_cast<int32_t>(TILE_SIZE),
                 static_cast<int32_t>(canvasW_),
@@ -1504,8 +1493,12 @@ int LayerDocument::commitStroke(
                 opacity,
                 eraseStrokes_ ? 1u : 0u,
             };
-            vkCmdPushConstants(cmd_, commitPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            vkCmdDispatch(cmd_, 32, 32, 1);
+            if (!recordStrokeCommit(cmd_, commitPipe_, commitPipeLayout_, set, push)) {
+                // No partial stroke can be safely journaled after a failed recording.
+                noteGpuFailure(VK_ERROR_INITIALIZATION_FAILED);
+                if (eglFenceFd >= 0) close(eglFenceFd);
+                return lastFd;
+            }
         }
         memoryBarrier(cmd_, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
