@@ -1,4 +1,5 @@
 #include "animation/cel_vulkan_upload.h"
+#include "animation/cel_vulkan_batch.h"
 #include "layers/tile_types.h"
 #include <vulkan/vulkan.h>
 #include <cassert>
@@ -126,6 +127,60 @@ int main() {
     assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(std::memcmp(source.mapped, dest.mapped, 2 * TILE_BYTE_SIZE) == 0);
+
+    // Exercise the real resource-owning batch on the software Vulkan driver.
+    {
+        CelVulkanImageSet ready;
+        CelVulkanUploadBatch batch;
+        assert(batch.initialize(physical, device, family, 512, 256, 2, 64u * 1024u * 1024u) == VK_SUCCESS);
+        assert(!batch.take(ready) && batch.poll() == VK_ERROR_INITIALIZATION_FAILED);
+        assert(!batch.stage(0, 0, nullptr, TILE_BYTE_SIZE));
+        assert(!batch.stage(2, 0, src, TILE_BYTE_SIZE));
+        assert(!batch.stage(0, 0, src, TILE_BYTE_SIZE - 1));
+        assert(batch.stage(0, 0, src, TILE_BYTE_SIZE));
+        assert(!batch.stage(0, 0, src, TILE_BYTE_SIZE));
+        assert(batch.submit(queue) == VK_ERROR_INITIALIZATION_FAILED); // incomplete, retryable
+        assert(batch.stage(1, 0, src + TILE_BYTE_SIZE, TILE_BYTE_SIZE));
+        assert(batch.submit(queue) == VK_SUCCESS);
+        assert(!batch.stage(0, 0, src, TILE_BYTE_SIZE));
+        assert(!batch.take(ready)); // only wait/poll can mark completion
+        assert(batch.wait(UINT64_MAX) == VK_SUCCESS);
+        assert(batch.take(ready) && ready.size() == 2 && !ready.vacant());
+        assert(!batch.take(ready));
+        assert(ready.tiles()[0].x == 0 && ready.tiles()[1].x == 1);
+        // An allocation failure must not touch the prior published set.
+        CelVulkanUploadBatch tooSmall;
+        assert(tooSmall.initialize(physical, device, family, 256, 256, 1, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(ready.size() == 2 && ready.tiles()[0].image != VK_NULL_HANDLE);
+        // Copy the owned images back to verify both tile contents byte-for-byte.
+        Buffer result = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2 * TILE_BYTE_SIZE);
+        VkCommandBuffer cmd2{}; assert(vkAllocateCommandBuffers(device, &commandInfo, &cmd2) == VK_SUCCESS);
+        assert(vkBeginCommandBuffer(cmd2, &begin) == VK_SUCCESS);
+        for (int i = 0; i < 2; ++i) {
+            VkBufferImageCopy region{}; region.bufferOffset = static_cast<VkDeviceSize>(i) * TILE_BYTE_SIZE;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {256, 256, 1};
+            vkCmdCopyImageToBuffer(cmd2, ready.tiles()[i].image, VK_IMAGE_LAYOUT_GENERAL, result.buffer, 1, &region);
+        }
+        VkBufferMemoryBarrier host2 = host; host2.buffer = result.buffer;
+        vkCmdPipelineBarrier(cmd2, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host2, 0, nullptr);
+        assert(vkEndCommandBuffer(cmd2) == VK_SUCCESS);
+        VkFence fence2{}; assert(vkCreateFence(device, &fenceInfo, nullptr, &fence2) == VK_SUCCESS);
+        VkSubmitInfo submit2 = submit; submit2.pCommandBuffers = &cmd2;
+        assert(vkQueueSubmit(queue, 1, &submit2, fence2) == VK_SUCCESS);
+        assert(vkWaitForFences(device, 1, &fence2, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        assert(std::memcmp(source.mapped, result.mapped, 2 * TILE_BYTE_SIZE) == 0);
+        vkDestroyFence(device, fence2, nullptr);
+        vkUnmapMemory(device, result.memory); vkDestroyBuffer(device, result.buffer, nullptr); vkFreeMemory(device, result.memory, nullptr);
+        ready.reset(); // consumer fence has completed
+        CelVulkanUploadBatch blank; CelVulkanImageSet empty;
+        assert(blank.initialize(physical, device, family, 512, 256, 0, 0) == VK_SUCCESS);
+        assert(blank.submit(VK_NULL_HANDLE) == VK_SUCCESS && blank.take(empty) && empty.size() == 0);
+        empty.reset();
+        // A pending batch may be abandoned; its destructor waits for its fence.
+        CelVulkanUploadBatch pending;
+        assert(pending.initialize(physical, device, family, 256, 256, 1, 64u * 1024u * 1024u) == VK_SUCCESS);
+        assert(pending.stage(0, 0, src, TILE_BYTE_SIZE) && pending.submit(queue) == VK_SUCCESS);
+    }
     vkDestroyFence(device, fence, nullptr); vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyImage(device, a.image, nullptr); vkFreeMemory(device, a.memory, nullptr);
     vkDestroyImage(device, b.image, nullptr); vkFreeMemory(device, b.memory, nullptr);

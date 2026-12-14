@@ -188,14 +188,38 @@ limited to 64 tiles per call. Host tests inspect command order and rejected
 inputs; CI also runs an upload/readback test on Mesa's software Vulkan driver
 with the Khronos validation layer. Software Vulkan is not an Android GPU test.
 
-This is **only a command recorder**: it does not allocate images, submit or wait
+The recorder itself does not allocate images, submit or wait
 on a GPU queue, handle GLES/Vulkan fences, publish the new cel, or draw to the
 canvas. The caller must synchronize host writes and noncoherent memory, provide
 fresh private transfer-destination images, maintain resources until fences
 signal and serialize queue/command access. The safe renderer adapter, batching,
-error/device-loss recovery and app integration remain unfinished. The function
-is compiled for Android but not used by the app; no independent-cel drawing or
+error/device-loss recovery and app integration remain unfinished. The recorder and separate experimental batch
+are compiled for Android but not used by the app; no independent-cel drawing or
 switching is exposed. Existing painting and the layer flipbook are unchanged.
+
+## Experimental owned Vulkan cel batch
+
+`animation/cel_vulkan_batch.h` implements an isolated native upload batch. It
+allocates fresh RGBA16F images in one device-memory slab, a bounded coherent
+host staging buffer (maximum 64 MiB), its own command pool and a fence. The
+caller supplies an image-memory budget. It validates coordinates and duplicate
+tiles, records the existing Vulkan transfer commands, submits to a caller-owned
+queue and only hands off the image set after its fence signals. A blank cel has
+no image allocation. The previous image set is not touched by a failed batch.
+Software-Vulkan validation tests exercise real allocation, upload, readback,
+budget refusal, unfinished staging, empty cels and pending-batch destruction.
+
+This remains **isolated experimental code**, not wired to the canvas. Queue
+access must be externally synchronized, and the supplied queue must belong to
+the specified graphics/compute family. The device must outlive batches and
+image sets. Destroying a pending batch waits for its fence and must not run on a
+latency-sensitive thread. After handoff, the caller must wait for all later GPU
+consumers before destroying the image set. There are no image views, compositor
+integration, renderer-thread orchestration, GLES fence integration, undo or
+Android device/lifecycle tests. Device loss is reported but not recovered. If
+an unexpected fence-wait failure prevents proving safety, destruction leaks the
+resources instead of freeing them while potentially in use. No independent-cel
+drawing or switching is exposed in the app.
 
 ## Archive compatibility and safety
 

@@ -10,6 +10,7 @@ find_package(Vulkan REQUIRED)
 add_library(artengine_native SHARED
     animation/cel_edit_session.cpp
     animation/cel_vulkan_upload.cpp
+    animation/cel_vulkan_batch.cpp
     core/vulkan_context.cpp
     core/vulkan_stroke_compositor.cpp
     interop/ahb_interop.cpp

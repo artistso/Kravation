@@ -1,0 +1,118 @@
+#include "animation/cel_vulkan_batch.h"
+#include "layers/tile_types.h"
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+using namespace animation;
+template<class T> T id(std::uintptr_t n) { if constexpr (std::is_pointer_v<T>) return reinterpret_cast<T>(n); else return static_cast<T>(n); }
+static uintptr_t nextId = 100;
+static int failAt = 0, calls = 0, images = 0, buffers = 0, pools = 0, fences = 0, waits = 0;
+static bool pending = false;
+static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
+static bool fail() { return ++calls == failAt; }
+extern "C" {
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* p) {
+    *p = {}; p->optimalTilingFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+}
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* p) {
+    *p = {}; p->memoryTypeCount = 1; p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* out) {
+    if (fail()) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    *out = id<VkImage>(nextId++); ++images; return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) { assert(!pending); --images; }
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* r) {
+    *r = {}; r->size = TILE_BYTE_SIZE; r->alignment = 256; r->memoryTypeBits = 1;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+    if (fail()) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    *out = id<VkDeviceMemory>(nextId++); allocations.emplace(*out, std::vector<std::uint8_t>(info->allocationSize)); return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice, VkDeviceMemory mem, const VkAllocationCallbacks*) { assert(!pending); assert(allocations.erase(mem) == 1); }
+VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return fail() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
+    if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = id<VkBuffer>(nextId++); ++buffers; return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) { assert(!pending); --buffers; }
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements* r) {
+    *r = {}; r->size = TILE_BYTE_SIZE; r->alignment = 256; r->memoryTypeBits = 1;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return fail() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice, VkDeviceMemory mem, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
+    if (fail()) return VK_ERROR_MEMORY_MAP_FAILED;
+    *out = allocations.at(mem).data(); return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice, VkDeviceMemory) { assert(!pending); }
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* out) {
+    if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = id<VkCommandPool>(nextId++); ++pools; return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkDestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) { assert(!pending); --pools; }
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* out) {
+    if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = id<VkCommandBuffer>(nextId++); return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* out) {
+    if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = id<VkFence>(nextId++); ++fences; return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkDestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) { assert(!pending); --fences; }
+VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return fail() ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer) { return fail() ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS; }
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+    uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {}
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*) {}
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
+    if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    pending = true; return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice, VkFence) { return pending ? VK_NOT_READY : VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t timeout) {
+    ++waits; if (timeout == 0 && pending) return VK_TIMEOUT; pending = false; return VK_SUCCESS;
+}
+}
+static void clean() { assert(!pending && images == 0 && buffers == 0 && pools == 0 && fences == 0 && allocations.empty()); }
+int main() {
+    auto physical = id<VkPhysicalDevice>(1); auto device = id<VkDevice>(2); auto queue = id<VkQueue>(3);
+    std::vector<std::uint8_t> raw(TILE_BYTE_SIZE, 42);
+    // Inject failure at every allocation, bind, map, record and submission step.
+    for (int point = 1; point <= 13; ++point) {
+        calls = 0; failAt = point;
+        {
+            CelVulkanUploadBatch batch;
+            VkResult result = batch.initialize(physical, device, 0, 256, 256, 1, 8 * TILE_BYTE_SIZE);
+            if (result == VK_SUCCESS) {
+                assert(batch.stage(0, 0, raw.data(), raw.size()));
+                result = batch.submit(queue);
+            }
+            assert(result != VK_SUCCESS);
+        }
+        clean();
+    }
+    failAt = 0; calls = 0;
+    {
+        CelVulkanUploadBatch batch; CelVulkanImageSet result;
+        assert(batch.initialize(physical, device, 0, 256, 256, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+        assert(batch.stage(0, 0, raw.data(), raw.size()) && batch.submit(queue) == VK_SUCCESS);
+        assert(batch.poll() == VK_NOT_READY && batch.wait(0) == VK_TIMEOUT && !batch.take(result));
+        assert(batch.wait(UINT64_MAX) == VK_SUCCESS && batch.take(result));
+        assert(result.size() == 1 && result.tiles()[0].image != VK_NULL_HANDLE);
+        result.reset();
+    }
+    clean();
+    const int beforeWait = waits;
+    {
+        CelVulkanUploadBatch batch;
+        assert(batch.initialize(physical, device, 0, 256, 256, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+        assert(batch.stage(0, 0, raw.data(), raw.size()) && batch.submit(queue) == VK_SUCCESS);
+    }
+    assert(waits == beforeWait + 1); clean();
+    std::cout << "animation Vulkan batch failure/lifetime tests passed\n";
+}
