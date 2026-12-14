@@ -1,4 +1,5 @@
 #include "animation/cel_vulkan_batch.h"
+#include "animation/cel_vulkan_readback_batch.h"
 #include "animation/cel_vulkan_sink.h"
 #include "animation/cel_vulkan_publication.h"
 #include "layers/tile_types.h"
@@ -13,6 +14,7 @@ template<class T> T id(std::uintptr_t n) { if constexpr (std::is_pointer_v<T>) r
 static uintptr_t nextId = 100;
 static int failAt = 0, calls = 0, images = 0, buffers = 0, pools = 0, fences = 0, waits = 0;
 static bool pending = false;
+static VkResult waitOverride = VK_SUCCESS;
 static std::unordered_map<VkImageView, VkImage> imageViews;
 static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
 static bool fail() { return ++calls == failAt; }
@@ -82,13 +84,20 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer) { return fail
 VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
     uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {}
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*) {}
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {}
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
     if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pending = true; return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice, VkFence) { return pending ? VK_NOT_READY : VK_SUCCESS; }
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t timeout) {
-    ++waits; if (timeout == 0 && pending) return VK_TIMEOUT; pending = false; return VK_SUCCESS;
+    ++waits;
+    if (waitOverride != VK_SUCCESS) {
+        if (waitOverride == VK_ERROR_DEVICE_LOST) pending = false;
+        return waitOverride;
+    }
+    if (timeout == 0 && pending) return VK_TIMEOUT;
+    pending = false; return VK_SUCCESS;
 }
 }
 struct MockPublisher final : CelVulkanPublisher {
@@ -107,6 +116,57 @@ static void clean() { assert(!pending && images == 0 && buffers == 0 && pools ==
 int main() {
     auto physical = id<VkPhysicalDevice>(1); auto device = id<VkDevice>(2); auto queue = id<VkQueue>(3);
     std::vector<std::uint8_t> raw(TILE_BYTE_SIZE, 42);
+    CelVulkanReadbackBatch::Source source{0, 0, id<VkImage>(44)};
+    // All partially initialized readback resources must be reclaimed.
+    for (int point = 1; point <= 10; ++point) {
+        calls = 0; failAt = point;
+        {
+            CelVulkanReadbackBatch batch;
+            VkResult result = batch.initialize(physical, device, 0, 256, 256, &source, 1, 8 * TILE_BYTE_SIZE);
+            if (result == VK_SUCCESS) result = batch.submit(queue);
+            assert(result != VK_SUCCESS);
+        }
+        clean();
+    }
+    failAt = 0; calls = 0;
+    {
+        CelVulkanReadbackBatch batch;
+        assert(batch.initialize(physical, device, 0, 256, 256, &source, 1, TILE_BYTE_SIZE - 1) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    clean();
+    {
+        CelVulkanReadbackBatch batch;
+        CelVulkanReadbackBatch::Source duplicate[]{{0, 0, id<VkImage>(44)}, {0, 0, id<VkImage>(45)}};
+        assert(batch.initialize(physical, device, 0, 512, 256, duplicate, 2, 8 * TILE_BYTE_SIZE) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(batch.initialize(physical, device, 0, 256, 256, &source, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+        const std::uint8_t* pixels = reinterpret_cast<const std::uint8_t*>(1);
+        assert(!batch.pixels(0, pixels) && pixels == reinterpret_cast<const std::uint8_t*>(1));
+        assert(batch.submit(queue) == VK_SUCCESS && batch.poll() == VK_NOT_READY && batch.wait(0) == VK_TIMEOUT);
+        assert(!batch.pixels(0, pixels));
+        waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
+        assert(batch.wait(UINT64_MAX) == VK_ERROR_OUT_OF_HOST_MEMORY && !batch.pixels(0, pixels));
+        waitOverride = VK_SUCCESS;
+        assert(batch.wait(UINT64_MAX) == VK_SUCCESS && batch.pixels(0, pixels) && pixels && !batch.pixels(1, pixels));
+    }
+    clean();
+    {
+        CelVulkanReadbackBatch batch;
+        assert(batch.initialize(physical, device, 0, 256, 256, &source, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+        assert(batch.submit(queue) == VK_SUCCESS);
+        const std::uint8_t* pixels = nullptr;
+        waitOverride = VK_ERROR_DEVICE_LOST;
+        assert(batch.wait(UINT64_MAX) == VK_ERROR_DEVICE_LOST && !batch.pixels(0, pixels));
+        waitOverride = VK_SUCCESS;
+        assert(batch.wait(UINT64_MAX) == VK_ERROR_DEVICE_LOST && !batch.pixels(0, pixels));
+    }
+    clean();
+    const int beforeReadbackWait = waits;
+    {
+        CelVulkanReadbackBatch batch;
+        assert(batch.initialize(physical, device, 0, 256, 256, &source, 1, 8 * TILE_BYTE_SIZE) == VK_SUCCESS);
+        assert(batch.submit(queue) == VK_SUCCESS);
+    }
+    assert(waits == beforeReadbackWait + 1); clean();
     // Inject failure at every allocation, bind, map, record and submission step.
     for (int point = 1; point <= 14; ++point) {
         calls = 0; failAt = point;

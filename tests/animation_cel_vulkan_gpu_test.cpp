@@ -1,5 +1,6 @@
 #include "animation/cel_vulkan_upload.h"
 #include "animation/cel_vulkan_readback.h"
+#include "animation/cel_vulkan_readback_batch.h"
 #include "animation/cel_vulkan_batch.h"
 #include "animation/cel_vulkan_sink.h"
 #include "animation/cel_vulkan_publication.h"
@@ -415,7 +416,6 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
         writes[i].descriptorType = bindings[i].descriptorType; writes[i].pImageInfo = &infos[i];
     }
     vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
-    Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, TILE_BYTE_SIZE);
     VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     CelDirtyCoord written{0, 0}; CelGpuWorkspace::WriteTicket write;
@@ -439,19 +439,16 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     CelGpuWorkspace::Snapshot snapshot; assert(work->beginReadback(snapshot));
     assert(!work->registerGpuWrite(&written, 1, write)); // snapshot freezes writes
-    VkCommandBuffer readCmd{}; assert(vkAllocateCommandBuffers(device, &cai, &readCmd) == VK_SUCCESS);
-    assert(vkBeginCommandBuffer(readCmd, &begin) == VK_SUCCESS);
-    VulkanCelReadbackTile tile{snapshot.coords[0].x, snapshot.coords[0].y, cel.find(0, 0)->image, 0};
-    assert(recordVulkanCelReadback(readCmd, output.buffer, TILE_BYTE_SIZE, 256, 256, &tile, 1));
-    assert(vkEndCommandBuffer(readCmd) == VK_SUCCESS);
-    assert(vkResetFences(device, 1, &fence) == VK_SUCCESS);
-    submit.pCommandBuffers = &readCmd;
-    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
-    assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
-    assert(std::memcmp(output.mapped, stroke.data(), TILE_BYTE_SIZE) == 0);
-    assert(work->completeReadback(snapshot, {{0, 0, 123, static_cast<const std::uint8_t*>(output.mapped), TILE_BYTE_SIZE}}));
+    CelVulkanReadbackBatch::Source source{snapshot.coords[0].x, snapshot.coords[0].y, cel.find(0, 0)->image};
+    CelVulkanReadbackBatch readback;
+    assert(readback.initialize(physical, device, family, 256, 256, &source, 1, budget) == VK_SUCCESS);
+    const std::uint8_t* pixels = nullptr;
+    assert(!readback.pixels(0, pixels) && readback.submit(queue) == VK_SUCCESS);
+    assert(!readback.pixels(0, pixels)); // until completion is observed
+    assert(readback.wait(UINT64_MAX) == VK_SUCCESS && readback.pixels(0, pixels));
+    assert(std::memcmp(pixels, stroke.data(), TILE_BYTE_SIZE) == 0);
+    assert(work->completeReadback(snapshot, {{0, 0, 123, pixels, TILE_BYTE_SIZE}}));
     assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
-    vkFreeCommandBuffers(device, pool, 1, &readCmd);
     work.reset(); cel.reset(); strokeImage.reset();
     auto reopened = CelWorkspaceSession::open(root, 1, 0); assert(reopened);
     TestPublisher publisher; std::mutex mutex;
@@ -461,7 +458,6 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, stroke.data());
     publisher.visible.reset(); reopened.reset();
     vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
-    vkUnmapMemory(device, output.memory); vkDestroyBuffer(device, output.buffer, nullptr); vkFreeMemory(device, output.memory, nullptr);
     vkDestroyDescriptorPool(device, descriptors, nullptr); vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr); vkDestroyDescriptorSetLayout(device, layout, nullptr);
     vkDestroySampler(device, sampler, nullptr);

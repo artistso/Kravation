@@ -314,6 +314,27 @@ storage path with validation. This is not live canvas integration and is not a
 basis for saving real artwork until renderer synchronization, resource lifetime,
 concurrency, lifecycle and real-device failure behavior are implemented and tested.
 
+## Experimental owned Vulkan readback
+
+`CelVulkanReadbackBatch` owns one bounded host-coherent staging buffer, a
+command pool and a fence for up to 64 borrowed RGBA16F tile images. It exposes
+pixels only after `poll` or `wait` reports successful fence completion; timeout
+or an unexpected wait error never exposes data. Partial allocation failures are
+cleaned up. Its destructor waits for pending work and, if an unexpected wait
+failure prevents proving completion, intentionally leaks its own Vulkan objects
+rather than freeing possibly in-use resources. The caller must also retain the
+borrowed images until completion is established. Host-coherent memory is
+required; there is no noncoherent fallback. Allocation and waits must happen
+off the input/render thread.
+
+The class does not own source images, submit under a shared queue lock, freeze
+drawing, coordinate GLES, validate the source image format/layout, or update the
+workspace itself. Callers remain responsible for these duties and for orderly
+shutdown and device-loss handling. The software-Vulkan stroke test uses it with
+the GPU save gate, and mock tests cover initialization failures and fence
+results. It is not connected to the Android renderer and is not a production
+artwork-save path.
+
 ## Experimental GPU dirty-save gate
 
 `CelGpuWorkspace` owns an offline workspace and gates saves and cel publication
