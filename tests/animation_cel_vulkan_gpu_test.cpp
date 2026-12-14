@@ -246,6 +246,25 @@ static void testBlankCelTiles(VkPhysicalDevice physical, VkDevice device, std::u
         assert(use.submitted(1)); // verifyImage completed each submission
     }
     assert(publication.collectCompleted(1) && publication.shutdownAfterQueueIdle());
+    workspace.reset();
+    std::vector<std::uint8_t> painted(TILE_BYTE_SIZE, 0);
+    for (std::size_t i = 0; i < painted.size(); i += 8) { painted[i + 1] = 0x38; painted[i + 7] = 0x38; }
+    editor = CelEditSession::open(root); assert(editor);
+    assert(editor->setTile(10, 1, 0, 120, encodeTile(painted.data())));
+    assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+    workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+    CelVulkanPublication restored;
+    assert(publishSavedCelTiles(*workspace, restored, physical, device, family, queue, mutex, 64u * 1024u * 1024u)
+        == CelBlankResult::Published);
+    {
+        auto use = restored.lockForRecording(); const auto* tiles = use.images(); assert(tiles && tiles->size() == 6);
+        for (std::uint32_t y = 0; y < 2; ++y) for (std::uint32_t x = 0; x < 3; ++x) {
+            const auto* tile = tiles->find(x, y); assert(tile);
+            verifyImage(physical, device, queue, pool, tile->image, x == 1 && y == 0 ? painted.data() : zeros.data());
+        }
+        assert(use.submitted(1));
+    }
+    assert(restored.shutdownAfterQueueIdle());
     workspace.reset(); std::filesystem::remove_all(root);
 }
 
@@ -523,8 +542,39 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
         == CelVulkanStageResult::Staged);
     assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
-    publication.shutdownAfterQueueIdle();
-    work.reset(); strokeImage.reset();
+    assert(publication.shutdownAfterQueueIdle());
+    work.reset();
+    // Reopen into a fresh GPU workspace, preserve the saved pixels and draw a
+    // second stroke through the same guarded path before saving a second time.
+    auto reopenedWork = CelGpuWorkspace::open(root, 1, 0); assert(reopenedWork);
+    CelVulkanPublication reopenedPublication;
+    assert(publishSavedCelTiles(*reopenedWork, reopenedPublication, physical, device, family, queue, queueMutex, budget)
+        == CelBlankResult::Published);
+    {
+        auto use = reopenedPublication.lockForRecording();
+        const auto* image = use.images()->find(0, 0); assert(image);
+        verifyImage(physical, device, queue, pool, image->image, expected.data());
+        assert(use.submitted(1)); // verifyImage waited for completion
+    }
+    VkCommandBuffer cmd2{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd2) == VK_SUCCESS);
+    assert(vkBeginCommandBuffer(cmd2, &begin) == VK_SUCCESS);
+    auto second = CelPublishedStroke::record(*reopenedWork, reopenedPublication, device, cmd2, pipeline, pipelineLayout,
+        strokeImage.find(0, 0)->view, sampler, VK_IMAGE_LAYOUT_GENERAL, {}, &target, 1);
+    assert(second && vkEndCommandBuffer(cmd2) == VK_SUCCESS);
+    VkFence fence2{}; assert(vkCreateFence(device, &fi, nullptr, &fence2) == VK_SUCCESS);
+    VkSubmitInfo submit2 = submit; submit2.pCommandBuffers = &cmd2;
+    assert(vkQueueSubmit(queue, 1, &submit2, fence2) == VK_SUCCESS);
+    assert(second->completeSubmission(true, 2)); second.reset();
+    assert(vkWaitForFences(device, 1, &fence2, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    CelPublishedStageTile secondStage{{0, 0}, 125};
+    assert(stagePublishedCelDirtyTiles(*reopenedWork, reopenedPublication, physical, device, family, queue,
+        queueMutex, &secondStage, 1, budget) == CelVulkanStageResult::Staged);
+    assert(reopenedWork->save() == GpuSaveResult::Committed);
+    // 0.3125 + 0.5 * (1 - 0.3125) = 0.65625 (half 0x3940).
+    for (std::size_t i = 0; i < expected.size(); i += 8) {
+        if (expected[i + 7]) { expected[i] = 0x40; expected[i + 1] = 0x39; expected[i + 6] = 0x40; expected[i + 7] = 0x39; }
+    }
+    assert(reopenedPublication.shutdownAfterQueueIdle()); reopenedWork.reset(); strokeImage.reset();
     auto reopened = CelWorkspaceSession::open(root, 1, 0); assert(reopened);
     TestPublisher publisher; std::mutex mutex;
     CelVulkanTileSink sink(physical, device, family, queue, mutex, budget, publisher);
@@ -532,6 +582,7 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(publisher.info.cel == 10 && publisher.visible.size() == 1);
     verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, expected.data());
     publisher.visible.reset(); reopened.reset();
+    vkDestroyFence(device, fence2, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd2);
     vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkDestroyDescriptorPool(device, descriptors, nullptr); vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr); vkDestroyDescriptorSetLayout(device, layout, nullptr);

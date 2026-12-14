@@ -4,7 +4,7 @@
 #include <mutex>
 
 namespace animation {
-enum class CelBlankResult { Published, NotReady, NotBlank, TooManyTiles, ResourceFailure, PublicationChanged, GpuUncertain };
+enum class CelBlankResult { Published, NotReady, NotBlank, TooManyTiles, ResourceFailure, PublicationChanged, DataFailure, GpuUncertain };
 
 // Experimental worker-only preparation of a *saved, empty* independent cel.
 // Allocates zero-initialized private GPU tiles for the ENTIRE canvas (up to 64),
@@ -24,6 +24,15 @@ enum class CelBlankResult { Published, NotReady, NotBlank, TooManyTiles, Resourc
 // independently proven. No Android renderer, dynamic sparse growth, undo, GLES
 // synchronization or device-loss recovery is provided. Not safe for artwork.
 CelBlankResult publishBlankCelTiles(CelGpuWorkspace& workspace, CelVulkanPublication& publication,
+    VkPhysicalDevice physical, VkDevice device, std::uint32_t family, VkQueue queue,
+    std::mutex& queueMutex, VkDeviceSize deviceBudget);
+// Same bounded preparation for any saved cel. Existing compressed tiles are
+// verified and decoded into private images; missing tiles become transparent.
+// Corrupt/missing data returns DataFailure without publication. Like the blank
+// version, it refuses the same cel if already published and requires a clean,
+// externally serialized workspace. It reads the store synchronously; never use
+// on render/input/lifecycle threads. It does not change existing stored tiles.
+CelBlankResult publishSavedCelTiles(CelGpuWorkspace& workspace, CelVulkanPublication& publication,
     VkPhysicalDevice physical, VkDevice device, std::uint32_t family, VkQueue queue,
     std::mutex& queueMutex, VkDeviceSize deviceBudget);
 } // namespace animation

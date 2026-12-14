@@ -13,6 +13,7 @@
 #include <limits>
 #include <string>
 #include <filesystem>
+#include <fstream>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -461,7 +462,7 @@ int main() {
     clean();
     // Entire blank cels have bounded, zeroed private images; publication is
     // transactional even if another install occurs while upload is waiting.
-    for (int scenario = 0; scenario < 6; ++scenario) {
+    for (int scenario = 0; scenario < 7; ++scenario) {
         char temp[] = "/tmp/kravation-vk-blank-XXXXXX"; assert(mkdtemp(temp));
         std::filesystem::path root(temp);
         ProjectIndex project; project.width = scenario == 3 ? 2304 : 513;
@@ -469,7 +470,7 @@ int main() {
         project.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, project) == CommitResult::Committed);
         auto editor = CelEditSession::open(root);
         assert(editor && editor->createCel(10) && editor->setExposure(1, 0, 1, 10));
-        if (scenario == 4) {
+        if (scenario == 4 || scenario == 6) {
             std::vector<std::uint8_t> encoded(LZ4_compressBound(static_cast<int>(raw.size())));
             const int compressed = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
                 reinterpret_cast<char*>(encoded.data()), static_cast<int>(raw.size()), static_cast<int>(encoded.size()));
@@ -481,7 +482,7 @@ int main() {
         if (scenario == 5) assert(workspace->makeCel(11, false)); // unsaved selection
         CelVulkanPublication publication; std::mutex mutex;
         auto prepare = [&](VkDeviceSize budget) { return publishBlankCelTiles(*workspace, publication, physical, device, 0, queue, mutex, budget); };
-        const auto expectedFailure = scenario == 3 ? CelBlankResult::TooManyTiles : scenario == 4 ? CelBlankResult::NotBlank :
+        const auto expectedFailure = scenario == 3 ? CelBlankResult::TooManyTiles : (scenario == 4 || scenario == 6) ? CelBlankResult::NotBlank :
             scenario == 5 ? CelBlankResult::NotReady : CelBlankResult::ResourceFailure;
         assert(prepare(0) == expectedFailure);
         assert(!workspace->gpuDirty() && !workspace->gpuUncertain());
@@ -517,6 +518,25 @@ int main() {
             assert(workspace->gpuUncertain());
             CelVulkanPublication::Snapshot snapshot;
             assert(publication.snapshot(snapshot) && !snapshot.hasActive);
+        } else if (scenario == 4) {
+            assert(publishSavedCelTiles(*workspace, publication, physical, device, 0, queue, mutex, 8 * TILE_BYTE_SIZE)
+                == CelBlankResult::Published);
+            auto use = publication.lockForRecording();
+            assert(use.images() && use.images()->size() == 3 && use.images()->find(2, 0)); use.discard();
+        } else if (scenario == 5) {
+            std::vector<std::uint8_t> untouched{7};
+            assert(!workspace->readSavedTile(0, 0, untouched) && untouched == std::vector<std::uint8_t>{7});
+        } else if (scenario == 6) {
+            { CelVulkanTileSink sink(physical, device, 0, queue, mutex, 8 * TILE_BYTE_SIZE, publication);
+              assert(sink.begin({1, 1, 11, 513, 256, 1}) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish()); }
+            // Simulate corruption after opening, when reads must still recheck CRC.
+            { std::ofstream file(root / "animation" / "blobs" / "250.lz4", std::ios::binary | std::ios::trunc);
+              file << "broken"; assert(file.good()); }
+            std::vector<std::uint8_t> untouched{7};
+            assert(!workspace->readSavedTile(0, 0, untouched) && untouched == std::vector<std::uint8_t>{7});
+            assert(publishSavedCelTiles(*workspace, publication, physical, device, 0, queue, mutex, 8 * TILE_BYTE_SIZE)
+                == CelBlankResult::DataFailure);
+            auto use = publication.lockForRecording(); assert(use.images() && use.info().cel == 11); use.discard();
         }
         assert(publication.shutdownAfterQueueIdle()); workspace.reset(); std::filesystem::remove_all(root);
         clean();

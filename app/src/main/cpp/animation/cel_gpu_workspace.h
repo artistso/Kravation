@@ -45,6 +45,13 @@ public:
     bool writePending() const { return writePending_; }
     bool gpuUncertain() const { return writeUncertain_; }
     bool usable() const { return workspace_->usable(); }
+    // Read a saved compressed tile only when no CPU/GPU edits can be bypassed.
+    // Output stays unchanged on error; an absent sparse tile yields empty bytes.
+    // Caller must serialize this workspace, and this does synchronous disk I/O.
+    bool readSavedTile(std::uint32_t x, std::uint32_t y, std::vector<std::uint8_t>& out) const {
+        return workspace_->usable() && !workspace_->dirty() && !pending_ && !writePending_ &&
+            !writeUncertain_ && !dirtyCount_ && workspace_->readTile(x, y, out);
+    }
 
     // Creating/replacing the active cel while readback or GPU edits exist is
     // forbidden. A newly created cel must be saved before treating it as durable.

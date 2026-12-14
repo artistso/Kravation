@@ -360,6 +360,25 @@ sizes and the guarded blank-cel stroke/save/reopen path. There is no Android
 canvas integration, undo, incremental tile allocation or Android device/lifecycle
 verification; do not use experimental storage for real artwork.
 
+## Preparing a saved cel for further drawing (experimental)
+
+`publishSavedCelTiles` extends the bounded blank-cel preparation path to a saved
+independent cel containing artwork. It rechecks each stored tile, decompresses it
+into its matching private image and initializes absent tiles as transparent. It
+only accepts a clean, saved workspace; failed reads, CRC/decompression errors,
+allocation failure or an intervening publication leave the old visible set
+unchanged. The caller must still serialize workspace access and ensure the store
+has one writer. GPU uncertainty freezes the workspace, as with blank preparation.
+
+Software Vulkan exercises drawing a cel, saving it, reopening it into a new GPU
+workspace, drawing again and saving again; a separate non-aligned canvas test
+checks both restored and transparent tiles. Host mocks check corruption after
+opening and preservation of the prior publication. This uses synthetic strokes,
+not stylus input or the Android renderer. It preallocates at most 64 whole-canvas
+GPU tiles, has no undo or dynamic sparse growth, and has not been tested for
+Android lifecycle, process death or real-device GPU failures. Independent cels
+remain disconnected from the live canvas and should not be used for real artwork.
+
 ## Published-cel stroke recording (experimental)
 
 `CelPublishedStroke` records the production stroke shader against existing
