@@ -897,7 +897,12 @@ void LayerDocument::enqueueReadback(ReadbackJob job) {
 }
 
 int LayerDocument::submit(VulkanContext& vk, VkCommandBuffer cmd, int eglFenceFd, bool hasReadback, ReadbackJob job) {
-    bool hasWait = vk.importEglFenceIntoSemaphore(eglFenceFd);
+    const auto imported = vk.importEglFenceIntoSemaphore(eglFenceFd);
+    if (imported == NativeFenceImport::Failed) {
+        noteGpuFailure(VK_ERROR_UNKNOWN);
+        return -1;
+    }
+    const bool hasWait = imported == NativeFenceImport::SemaphoreWait;
     // ALL_COMMANDS matches the stroke compositor: the imported GLES fence must
     // cover the canvas ownership acquire even when its source stage is TOP_OF_PIPE.
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

@@ -5,6 +5,7 @@
 #include "diag/diag_android.h"
 
 #include <cstring>
+#include <unistd.h>
 #include <vector>
 
 #define LOGI(...) KLOG_I("VulkanCompositor", __VA_ARGS__)
@@ -403,17 +404,24 @@ int VulkanStrokeCompositor::commitStroke(
     int eglFenceFd
 ) {
     if (pipeline_ == VK_NULL_HANDLE || vkCtx.device == VK_NULL_HANDLE) {
-        return -1;
+        if (eglFenceFd >= 0) close(eglFenceFd);
+        return kInteropFailure;
     }
 
-    // Ensure previous submission using cmdBuf_ has retired before resetting
-    vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
+    // Ensure previous submission using cmdBuf_ has retired before resetting.
+    if (vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (eglFenceFd >= 0) close(eglFenceFd);
+        return kInteropFailure;
+    }
 
     if (!ensureTargetsBound(vkCtx.device, activeStroke, committedCanvas)) {
-        return -1;
+        if (eglFenceFd >= 0) close(eglFenceFd);
+        return kInteropFailure;
     }
 
-    bool hasWaitSem = vkCtx.importEglFenceIntoSemaphore(eglFenceFd);
+    const auto imported = vkCtx.importEglFenceIntoSemaphore(eglFenceFd);
+    if (imported == NativeFenceImport::Failed) return kInteropFailure;
+    const bool hasWaitSem = imported == NativeFenceImport::SemaphoreWait;
 
     vkResetFences(vkCtx.device, 1, &submitFence_);
     vkResetCommandBuffer(cmdBuf_, 0);
@@ -584,11 +592,17 @@ int VulkanStrokeCompositor::clearCanvas(
     int eglFenceFd
 ) {
     if (vkCtx.device == VK_NULL_HANDLE || committedCanvas.vkImage == VK_NULL_HANDLE) {
-        return -1;
+        if (eglFenceFd >= 0) close(eglFenceFd);
+        return kInteropFailure;
     }
 
-    vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
-    bool hasWaitSem = vkCtx.importEglFenceIntoSemaphore(eglFenceFd);
+    if (vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (eglFenceFd >= 0) close(eglFenceFd);
+        return kInteropFailure;
+    }
+    const auto imported = vkCtx.importEglFenceIntoSemaphore(eglFenceFd);
+    if (imported == NativeFenceImport::Failed) return kInteropFailure;
+    const bool hasWaitSem = imported == NativeFenceImport::SemaphoreWait;
 
     vkResetFences(vkCtx.device, 1, &submitFence_);
     vkResetCommandBuffer(cmdBuf_, 0);

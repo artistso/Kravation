@@ -33,13 +33,16 @@ private:
     );
 
 public:
+    // Distinguish an unsafe handoff from -1 (no fd / already completed).
+    static constexpr int kInteropFailure = -2;
     bool initialize(const VulkanContext& vkCtx, AAssetManager* assetManager);
     bool isReady() const { return pipeline_ != VK_NULL_HANDLE; }
     void invalidateCachedFramebuffers(VkDevice device);
 
     // Zero-copy Vulkan compositing pass: waits on OpenGL ES `eglFenceFd`, blends `activeStroke`
     // (RGBA16F premultiplied) onto `committedCanvas`, and returns an exported Android sync FD
-    // (-1 if already synchronized on fence fallback).
+    // (-1 for the existing no-fd paths; kInteropFailure if EGL fence import and
+    // CPU fallback both fail). Other legacy failure paths can still return -1.
     // `masterOpacity` is applied once so overlapping stamps cannot build past the brush opacity.
     int commitStroke(
         VulkanContext& vkCtx,

@@ -408,6 +408,25 @@ a current, healthy GL context; host tests exercise control flow, not EGL drivers
 or context-loss behavior. The normal successful path still uses an asynchronous
 native fence.
 
+## GLES-to-Vulkan native fence import fallback
+
+The Vulkan handoff now distinguishes a successful semaphore import from a
+CPU-completed fence and a failure. If a valid GLES sync fd cannot be imported,
+the caller waits on that fd and checks the sync-file fence status before
+submitting without a semaphore. Failed completion, invalid negative fd or device
+loss fails closed: the layer renderer latches its GPU fault; the fallback
+compositor reports an interop failure to JNI instead of submitting that work.
+The fd transfers to Vulkan only on successful import; otherwise it is closed
+after the fallback. A missing fd (`-1`) still relies on the GLES producer's
+existing `glFinish` fallback and a healthy current context. The CPU wait can
+block the GL thread indefinitely if the driver never signals.
+
+Host tests exercise ownership and branch decisions, not a real Android EGL/Vulkan
+import, the complete live submission path, or driver and lifecycle failure
+injection. Other fallback-compositor submit/fence error paths still conflate
+failure with a no-fd result, and device loss and teardown remain unresolved.
+This does not connect cel storage to the live canvas or make it safe for artwork.
+
 ## Vulkan-to-GLES native fence wait fallback
 
 The live GLES handoff now checks EGL import and wait results. It retains a duplicate
@@ -423,9 +442,8 @@ they do not exercise real EGL, a real Android sync file or GPU fault injection.
 
 This does **not** complete the wider cross-API contract. In particular, the
 existing `-1` producer result conflates already-completed work with some other
-failures; Vulkan semaphore import on the GLES-to-Vulkan path can still fail
-without a safe wait, and not all Vulkan fallback-compositor wait/submit errors
-are propagated. EGL success does not prove the context stays healthy. Device
+failures, and not all Vulkan fallback-compositor wait/submit errors are
+propagated. EGL success does not prove the context stays healthy. Device
 loss, teardown/resource lifetime and Android lifecycle/failure tests remain open.
 Do not entrust real cel artwork to the experimental path.
 

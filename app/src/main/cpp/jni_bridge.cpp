@@ -117,7 +117,7 @@ struct ArtEngineContext {
                 return false;
             }
             int clearFd = vkCompositor.clearCanvas(vulkan, committedCanvasSurface, -1);
-            if (!glesRenderer.waitOnVulkanFenceFd(clearFd)) {
+            if (clearFd == VulkanStrokeCompositor::kInteropFailure || !glesRenderer.waitOnVulkanFenceFd(clearFd)) {
                 document.reportInteropFailure(); return false;
             }
             document.onCanvasResized(canvasW, canvasH);
@@ -871,6 +871,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
                     eglFenceFd
                 );
             }
+            if (vkDoneFd == VulkanStrokeCompositor::kInteropFailure) ctx->document.reportInteropFailure();
             if (ctx->document.gpuFaulted()) {
                 if (vkDoneFd >= 0) close(vkDoneFd);
                 return; // do not reuse a surface while its GPU use is uncertain
@@ -1010,7 +1011,7 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeClearCanvasOnGlThr
             ctx->committedCanvasSurface,
             eglFd
         );
-        if (!ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd)) {
+        if (vkDoneFd == VulkanStrokeCompositor::kInteropFailure || !ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd)) {
             ctx->document.reportInteropFailure(); return;
         }
     }

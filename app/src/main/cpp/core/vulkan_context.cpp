@@ -1,4 +1,5 @@
 #include "core/vulkan_context.h"
+#include "interop/sync_file_wait.h"
 
 #include "diag/diag_android.h"
 
@@ -284,40 +285,25 @@ bool VulkanContext::initialize(bool enableValidationLayers) {
     return true;
 }
 
-bool VulkanContext::importEglFenceIntoSemaphore(int syncFd) {
-    if (syncFd < 0) {
-        return false;
-    }
-    if (!pfnImportSemaphoreFdKHR || device == VK_NULL_HANDLE || strokeReadySemaphore == VK_NULL_HANDLE) {
-        close(syncFd);
-        return false;
-    }
-
-    VkImportSemaphoreFdInfoKHR importInfo = {
-        .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
-        .semaphore = strokeReadySemaphore,
-        .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
-        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-        .fd = syncFd,
-    };
-
-    VkResult res = pfnImportSemaphoreFdKHR(device, &importInfo);
-    if (res != VK_SUCCESS) {
-        LOGE("vkImportSemaphoreFdKHR failed (%d); closing syncFd", static_cast<int>(res));
-        close(syncFd);
-        return false;
-    }
-    // Ownership of syncFd transferred to Vulkan on VK_SUCCESS
-    return true;
-}
-
-bool VulkanContext::waitOnEglFenceFd(int syncFd) {
-    if (!importEglFenceIntoSemaphore(syncFd)) {
-        return false;
-    }
-    VkCommandBuffer cmd = beginSingleTimeCommands();
-    endSingleTimeCommands(cmd, strokeReadySemaphore);
-    return true;
+NativeFenceImport VulkanContext::importEglFenceIntoSemaphore(int syncFd) {
+    auto result = importNativeFenceOrWait(syncFd,
+        [&](int fd) {
+            if (device == VK_NULL_HANDLE) return NativeFenceImportAttempt::Fatal;
+            if (!pfnImportSemaphoreFdKHR || strokeReadySemaphore == VK_NULL_HANDLE) return NativeFenceImportAttempt::RetryOnCpu;
+            VkImportSemaphoreFdInfoKHR info = {
+                .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+                .semaphore = strokeReadySemaphore,
+                .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                .fd = fd,
+            };
+            VkResult imported = pfnImportSemaphoreFdKHR(device, &info);
+            if (imported != VK_SUCCESS) LOGE("vkImportSemaphoreFdKHR failed (%d); waiting on fd", static_cast<int>(imported));
+            if (imported == VK_SUCCESS) return NativeFenceImportAttempt::Transferred;
+            return imported == VK_ERROR_DEVICE_LOST ? NativeFenceImportAttempt::Fatal : NativeFenceImportAttempt::RetryOnCpu;
+        }, waitForSuccessfulSyncFile, [](int fd) { close(fd); });
+    if (result == NativeFenceImport::Failed) LOGE("GLES fence completion could not be established");
+    return result;
 }
 
 int VulkanContext::exportSemaphoreSyncFd(VkSemaphore semaphore) {

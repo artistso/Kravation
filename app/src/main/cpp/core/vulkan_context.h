@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/vulkan_queue_sync.h"
+#include "interop/native_fence_import.h"
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 #include <cstdint>
@@ -40,13 +41,10 @@ public:
     bool initialize(bool enableValidationLayers = false);
     void destroy();
 
-    // Imports an Android native fence FD exported from EGL (eglDupNativeFenceFDANDROID)
-    // into strokeReadySemaphore without blocking the CPU.
-    // Ownership of `syncFd` transfers to Vulkan upon successful import!
-    bool importEglFenceIntoSemaphore(int syncFd);
-
-    // Convenience helper that imports `syncFd` and submits a queue wait on graphicsComputeQueue.
-    bool waitOnEglFenceFd(int syncFd);
+    // Consumes syncFd. Successful import requires a queue semaphore wait;
+    // otherwise a checked, potentially blocking CPU fallback establishes
+    // completion. Failed means the caller MUST NOT submit shared-surface work.
+    NativeFenceImport importEglFenceIntoSemaphore(int syncFd);
 
     // Exports a Vulkan semaphore signal as a native Android sync FD for EGL / LiteRT handoff.
     int exportSemaphoreSyncFd(VkSemaphore semaphore);
