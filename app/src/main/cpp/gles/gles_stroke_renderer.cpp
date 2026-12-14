@@ -1,9 +1,12 @@
 #include "gles/gles_stroke_renderer.h"
 #include "interop/native_fence_export.h"
+#include "interop/native_fence_wait.h"
+#include "interop/sync_file_wait.h"
 
 #include "diag/diag_android.h"
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -515,33 +518,25 @@ int GlesStrokeRenderer::exportCommitFenceFd() {
         [] { glFinish(); });
 }
 
-void GlesStrokeRenderer::waitOnVulkanFenceFd(int syncFd) {
-    if (syncFd < 0) {
-        return;
-    }
-
+bool GlesStrokeRenderer::waitOnVulkanFenceFd(int syncFd) {
     EGLDisplay dpy = eglGetCurrentDisplay();
-    if (dpy == EGL_NO_DISPLAY || !pfnEglCreateSyncKHR_ || !pfnEglDestroySyncKHR_) {
-        close(syncFd);
-        return;
-    }
-
-    EGLint attrs[] = {
-        EGL_SYNC_NATIVE_FENCE_FD_ANDROID, syncFd,
-        EGL_NONE,
-    };
-    EGLSyncKHR sync = pfnEglCreateSyncKHR_(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
-    if (sync == EGL_NO_SYNC_KHR) {
-        close(syncFd);
-        return;
-    }
-
-    if (pfnEglWaitSyncKHR_) {
-        pfnEglWaitSyncKHR_(dpy, sync, 0);
-    } else if (pfnEglClientWaitSyncKHR_) {
-        pfnEglClientWaitSyncKHR_(dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
-    }
-    pfnEglDestroySyncKHR_(dpy, sync);
+    const bool ok = waitNativeFenceOrCpu(syncFd, EGL_NO_SYNC_KHR,
+        [](int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); },
+        [&](int fd) -> EGLSyncKHR {
+            if (dpy == EGL_NO_DISPLAY || !pfnEglCreateSyncKHR_ || !pfnEglDestroySyncKHR_) return EGL_NO_SYNC_KHR;
+            EGLint attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE };
+            return pfnEglCreateSyncKHR_(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+        },
+        [&](EGLSyncKHR sync) {
+            if (pfnEglWaitSyncKHR_ && pfnEglWaitSyncKHR_(dpy, sync, 0) == EGL_TRUE) return true;
+            if (pfnEglClientWaitSyncKHR_ &&
+                pfnEglClientWaitSyncKHR_(dpy, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR) == EGL_CONDITION_SATISFIED_KHR) return true;
+            return false;
+        },
+        [&](EGLSyncKHR sync) { pfnEglDestroySyncKHR_(dpy, sync); }, waitForSuccessfulSyncFile,
+        [](int fd) { close(fd); });
+    if (!ok) LOGE("Vulkan native fence wait failed; shared surfaces must not be reused");
+    return ok;
 }
 
 void GlesStrokeRenderer::clearFboTransparent(GLuint fbo, uint32_t w, uint32_t h) {

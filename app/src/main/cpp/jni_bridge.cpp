@@ -117,7 +117,9 @@ struct ArtEngineContext {
                 return false;
             }
             int clearFd = vkCompositor.clearCanvas(vulkan, committedCanvasSurface, -1);
-            glesRenderer.waitOnVulkanFenceFd(clearFd);
+            if (!glesRenderer.waitOnVulkanFenceFd(clearFd)) {
+                document.reportInteropFailure(); return false;
+            }
             document.onCanvasResized(canvasW, canvasH);
             document.invalidateFlattened();
         }
@@ -873,7 +875,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
                 if (vkDoneFd >= 0) close(vkDoneFd);
                 return; // do not reuse a surface while its GPU use is uncertain
             }
-            ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd);
+            if (!ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd)) {
+                ctx->document.reportInteropFailure(); return;
+            }
             ctx->glesRenderer.clearFboTransparent(
                 ctx->activeStrokeSurface.glFbo,
                 ctx->activeStrokeSurface.width,
@@ -903,7 +907,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCommitStrokeAndDra
             if (compositeFd >= 0) close(compositeFd);
             return;
         }
-        ctx->glesRenderer.waitOnVulkanFenceFd(compositeFd);
+        if (!ctx->glesRenderer.waitOnVulkanFenceFd(compositeFd)) {
+            ctx->document.reportInteropFailure(); return;
+        }
     }
 
     ctx->glesRenderer.renderCommittedCanvasToTarget(
@@ -1004,7 +1010,9 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeClearCanvasOnGlThr
             ctx->committedCanvasSurface,
             eglFd
         );
-        ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd);
+        if (!ctx->glesRenderer.waitOnVulkanFenceFd(vkDoneFd)) {
+            ctx->document.reportInteropFailure(); return;
+        }
     }
 }
 

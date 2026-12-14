@@ -408,10 +408,26 @@ a current, healthy GL context; host tests exercise control flow, not EGL drivers
 or context-loss behavior. The normal successful path still uses an asynchronous
 native fence.
 
-This does **not** complete the wider cross-API safety contract: Vulkan semaphore
-import failure, Vulkan fence wait/export errors, EGL wait/import failure, device
-loss, resource lifetime and propagation to the owner need separate handling and
-Android failure-injection tests before real cel artwork is entrusted to this path.
+## Vulkan-to-GLES native fence wait fallback
+
+The live GLES handoff now checks EGL import and wait results. It retains a duplicate
+native sync fd until EGL confirms a server or client wait. If duplication, import
+or EGL waiting fails, it waits on the sync file on the CPU and verifies its fence
+status; readiness alone is not treated as success. If this also fails, JNI
+latches the document's sticky GPU fault and stops that rendering path and guarded
+saves instead of immediately reusing the shared surface. The normal EGL server
+wait remains asynchronous, though every native-fence handoff now duplicates an fd.
+The CPU fallback can block the GL thread indefinitely if the driver never signals.
+Host tests cover fd ownership, control flow and rejection of a non-sync file;
+they do not exercise real EGL, a real Android sync file or GPU fault injection.
+
+This does **not** complete the wider cross-API contract. In particular, the
+existing `-1` producer result conflates already-completed work with some other
+failures; Vulkan semaphore import on the GLES-to-Vulkan path can still fail
+without a safe wait, and not all Vulkan fallback-compositor wait/submit errors
+are propagated. EGL success does not prove the context stays healthy. Device
+loss, teardown/resource lifetime and Android lifecycle/failure tests remain open.
+Do not entrust real cel artwork to the experimental path.
 
 ## Shared live stroke command path
 

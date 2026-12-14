@@ -36,6 +36,8 @@ public:
     // Sticky GPU completion failure: existing state must not be saved as if
     // unfinished readback were valid. This does not implement recovery.
     bool gpuFaulted() const { return !gpuHealth_.healthy(); }
+    // Called when interop cannot prove safe surface reuse; also stops saves.
+    void reportInteropFailure() { noteGpuFailure(VK_ERROR_UNKNOWN); }
 
     void onCanvasResized(uint32_t width, uint32_t height);
     void invalidateFlattened();

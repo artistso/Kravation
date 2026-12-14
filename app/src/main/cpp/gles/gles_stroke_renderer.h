@@ -118,7 +118,7 @@ public:
     );
 
     int exportCommitFenceFd();
-    void waitOnVulkanFenceFd(int syncFd);
+    bool waitOnVulkanFenceFd(int syncFd);
     void clearFboTransparent(GLuint fbo, uint32_t w, uint32_t h);
     void destroyGl();
 };
