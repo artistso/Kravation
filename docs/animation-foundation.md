@@ -314,6 +314,38 @@ storage path with validation. This is not live canvas integration and is not a
 basis for saving real artwork until renderer synchronization, resource lifetime,
 concurrency, lifecycle and real-device failure behavior are implemented and tested.
 
+## First cel drawing slice: offscreen integration test
+
+A software-Vulkan integration test creates an independent empty cel and private
+RGBA16F image, applies the **production `stroke_commit.comp` shader** to a
+synthetic premultiplied stroke, reads the result back after a fence, stages and
+saves it, reopens the cel, uploads it again and checks every pixel. A forced
+blob collision exercises failed-save retention and retry. This tests the real
+stroke blending shader, storage and Vulkan transfers together, but the stroke
+is synthesized: no stylus input, GLES surface, live Android document or
+front-buffer synchronization participates. It is not an in-app drawing mode.
+
+The next live integration must explicitly address these boundaries:
+
+* `LayerDocument::commitStroke` targets `SparseRasterLayer` and its own tile
+  pool, descriptor state, Vulkan queue and undo/readback worker. Cel images
+  have different ownership; borrowed cel handles must never be freed by the
+  painting pool or outlive their owner.
+* Its stroke surface comes from GLES and is acquired through a native fence and
+  queue-family ownership transfer. A private software-Vulkan test cannot certify
+  this cross-API synchronization, or queue serialization with cel upload.
+* A workspace token tracks workspace changes, **not GPU writes**. The live path
+  needs an explicit write epoch or freeze covering every draw, undo, erasure,
+  background/teardown and readback until it has safely staged the matching data.
+* Worker fence-wait and submission failures, interrupted saves, low-memory and
+  device loss need a fail-closed result that reaches the project owner; mapped
+  readback bytes must never be treated as valid merely because a wait returned.
+* Opening, lifecycle/close and gallery operations must be coordinated with the
+  single writer and existing painting projects before exposing the feature.
+
+Until those contracts and Android-device tests exist, this test is evidence of
+an offscreen prototype only; do not save user artwork in the cel store.
+
 ## Archive compatibility and safety
 
 A v1 archive contains the painting manifest, recognized painting tiles, optional

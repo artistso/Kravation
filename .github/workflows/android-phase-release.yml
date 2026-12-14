@@ -63,7 +63,8 @@ jobs:
           ICD=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
           test -n "$ICD"
           glslangValidator -V app/src/main/shaders/tile_composite_fallback.comp -o /tmp/cel-composite.spv
-          if ! VK_ICD_FILENAMES="$ICD" /tmp/animation_cel_vulkan_gpu_test /tmp/cel-composite.spv > /tmp/cel-vulkan-test.log 2>&1; then
+          glslangValidator -V app/src/main/shaders/stroke_commit.comp -o /tmp/cel-stroke.spv
+          if ! VK_ICD_FILENAMES="$ICD" /tmp/animation_cel_vulkan_gpu_test /tmp/cel-composite.spv /tmp/cel-stroke.spv > /tmp/cel-vulkan-test.log 2>&1; then
             while IFS= read -r line; do printf '::error::%s\n' "$line"; done < /tmp/cel-vulkan-test.log
             exit 1
           fi
