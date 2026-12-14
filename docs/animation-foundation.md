@@ -337,6 +337,26 @@ the GPU save gate, and mock tests cover initialization failures and fence
 results. It is not connected to the Android renderer and is not a production
 artwork-save path.
 
+## Experimental fenced GPU-to-cel staging bridge
+
+`stageCelVulkanDirtyTiles` joins the workspace dirty gate and the owned Vulkan
+readback batch. A serialized worker provides every dirty coordinate, its borrowed
+image and fresh blob ID, or an explicit sparse erasure. The bridge validates the
+complete set, submits under the supplied shared queue mutex, waits for a fence,
+and atomically stages compressed pixels and erasures. It does not commit: a
+separate successful save is required. Invalid sources, allocation failures and
+staging collisions leave dirty work available for retry. An uncertain submission
+or fence result freezes the gate; the caller must retain source images until
+completion can actually be established.
+
+Mock tests exercise ordering, mixed erasure, retry and a failed wait; software
+Vulkan tests the production stroke shader through readback, staged-save,
+reopen and pixel comparison. This is synchronous, off-thread experimental code.
+It does not acquire renderer-owned images, freeze writes on its own, prove image
+identity, implement GLES interop or recover device loss. The caller must provide
+those guarantees, serialize workspace access and use the renderer's queue mutex.
+It is not connected to the live canvas or ready for user artwork.
+
 ## Experimental GPU dirty-save gate
 
 `CelGpuWorkspace` owns an offline workspace and gates saves and cel publication

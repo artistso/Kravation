@@ -6,6 +6,7 @@
 #include "animation/cel_vulkan_publication.h"
 #include "animation/cel_workspace_session.h"
 #include "animation/cel_gpu_workspace.h"
+#include "animation/cel_vulkan_stage.h"
 #include "layers/tile_types.h"
 #include "layers/stroke_commit_commands.h"
 #include "core/vulkan_queue_sync.h"
@@ -472,22 +473,28 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(work->finishGpuWrite(write, true));
     assert(work->save() == GpuSaveResult::GpuDirty);
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
-    CelGpuWorkspace::Snapshot snapshot; assert(work->beginReadback(snapshot));
-    assert(!work->registerGpuWrite(&written, 1, write)); // snapshot freezes writes
-    CelVulkanReadbackBatch::Source source{snapshot.coords[0].x, snapshot.coords[0].y, cel.find(0, 0)->image};
-    CelVulkanReadbackBatch readback;
-    assert(readback.initialize(physical, device, family, 256, 256, &source, 1, budget) == VK_SUCCESS);
-    const std::uint8_t* pixels = nullptr;
-    assert(!readback.pixels(0, pixels) && readback.submit(queue) == VK_SUCCESS);
-    assert(!readback.pixels(0, pixels)); // until completion is observed
-    assert(readback.wait(UINT64_MAX) == VK_SUCCESS && readback.pixels(0, pixels));
-    // 0.5 paint -> 0.625 with alpha lock -> 0.3125 after erasing.
     auto expected = stroke;
+    // 0.5 paint -> 0.625 with alpha lock -> 0.3125 after erasing.
     for (std::size_t i = 0; i < expected.size(); i += 8) {
         if (expected[i + 7]) { expected[i + 1] = 0x35; expected[i + 7] = 0x35; }
     }
-    assert(std::memcmp(pixels, expected.data(), TILE_BYTE_SIZE) == 0);
-    assert(work->completeReadback(snapshot, {{0, 0, 123, pixels, TILE_BYTE_SIZE}}));
+    std::mutex queueMutex;
+    CelVulkanStageSource stageSource{{0, 0}, cel.find(0, 0)->image, 123};
+    auto invalidSource = stageSource; invalidSource.coord.x = 1;
+    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &invalidSource, 1, budget)
+        == CelVulkanStageResult::InvalidSources);
+    assert(work->gpuDirty() && !work->readbackPending());
+    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &stageSource, 1, 0)
+        == CelVulkanStageResult::ResourceFailure);
+    assert(work->gpuDirty() && !work->readbackPending());
+    // A disk ID collision leaves the GPU data dirty so a fresh ID can retry.
+    assert(putCelBlob(root, 123, encodeTile(blank.data())));
+    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
+        == CelVulkanStageResult::StagingFailure);
+    assert(work->gpuDirty() && !work->readbackPending());
+    stageSource.blob = 124;
+    assert(stageCelVulkanDirtyTiles(*work, physical, device, family, queue, queueMutex, &stageSource, 1, budget)
+        == CelVulkanStageResult::Staged);
     assert(work->save() == GpuSaveResult::Committed && !work->workspaceDirty());
     work.reset(); cel.reset(); strokeImage.reset();
     auto reopened = CelWorkspaceSession::open(root, 1, 0); assert(reopened);

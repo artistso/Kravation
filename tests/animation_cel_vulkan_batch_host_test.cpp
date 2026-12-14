@@ -2,10 +2,12 @@
 #include "animation/cel_vulkan_readback_batch.h"
 #include "animation/cel_vulkan_sink.h"
 #include "animation/cel_vulkan_publication.h"
+#include "animation/cel_vulkan_stage.h"
 #include "layers/tile_types.h"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <filesystem>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -93,8 +95,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice, VkFence) { return pend
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t timeout) {
     ++waits;
     if (waitOverride != VK_SUCCESS) {
-        if (waitOverride == VK_ERROR_DEVICE_LOST) pending = false;
-        return waitOverride;
+        const VkResult result = waitOverride;
+        waitOverride = VK_SUCCESS;
+        if (result == VK_ERROR_DEVICE_LOST) pending = false;
+        return result;
     }
     if (timeout == 0 && pending) return VK_TIMEOUT;
     pending = false; return VK_SUCCESS;
@@ -298,6 +302,49 @@ int main() {
         }
         publication.shutdownAfterQueueIdle();
         assert(images == 0 && !install());
+    }
+    clean();
+    // Bridge test: a missing source or budget failure is retryable; a failed
+    // GPU wait freezes the owner and never stages the mapped output.
+    {
+        char temp[] = "/tmp/kravation-vk-stage-XXXXXX"; assert(mkdtemp(temp));
+        std::filesystem::path root(temp);
+        ProjectIndex project; project.width = 512; project.height = 256; project.settings = {2, 24, 1};
+        project.tracks = {{1, "Ink", {}}};
+        assert(commitCelProject(root, project) == CommitResult::Committed);
+        auto editor = CelEditSession::open(root);
+        std::vector<std::uint8_t> encoded(LZ4_compressBound(static_cast<int>(raw.size())));
+        const int compressed = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
+            reinterpret_cast<char*>(encoded.data()), static_cast<int>(raw.size()), static_cast<int>(encoded.size()));
+        assert(compressed > 0); encoded.resize(static_cast<std::size_t>(compressed));
+        assert(editor && editor->createCel(10) && editor->setTile(10, 1, 0, 100, encoded) && editor->setExposure(1, 0, 1, 10));
+        assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+        auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+        CelDirtyCoord coords[]{{0, 0}, {1, 0}}; CelGpuWorkspace::WriteTicket write;
+        assert(workspace->registerGpuWrite(coords, 2, write) && workspace->finishGpuWrite(write, true));
+        // Reverse the inputs: one readback plus an explicit sparse erasure.
+        CelVulkanStageSource sources[]{{coords[1], VK_NULL_HANDLE, 0}, {coords[0], id<VkImage>(55), 101}};
+        std::mutex queueMutex;
+        auto invalid = sources[1]; invalid.coord = coords[1];
+        CelVulkanStageSource duplicates[]{sources[0], invalid};
+        assert(stageCelVulkanDirtyTiles(*workspace, physical, device, 0, queue, queueMutex, duplicates, 2, 8 * TILE_BYTE_SIZE)
+            == CelVulkanStageResult::InvalidSources);
+        assert(workspace->gpuDirty() && !workspace->readbackPending());
+        assert(stageCelVulkanDirtyTiles(*workspace, physical, device, 0, queue, queueMutex, sources, 2, 0)
+            == CelVulkanStageResult::ResourceFailure);
+        assert(workspace->gpuDirty() && !workspace->readbackPending());
+        assert(stageCelVulkanDirtyTiles(*workspace, physical, device, 0, queue, queueMutex, sources, 2, 8 * TILE_BYTE_SIZE)
+            == CelVulkanStageResult::Staged);
+        assert(!workspace->gpuDirty() && workspace->workspaceDirty() && workspace->save() == GpuSaveResult::Committed);
+        auto reopened = CelWorkspaceSession::open(root, 1, 0); std::vector<std::uint8_t> bytes;
+        assert(reopened && reopened->readTile(1, 0, bytes) && bytes.empty()); reopened.reset();
+        assert(workspace->registerGpuWrite(coords, 1, write) && workspace->finishGpuWrite(write, true));
+        auto tile = sources[1]; tile.blob = 102; waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
+        assert(stageCelVulkanDirtyTiles(*workspace, physical, device, 0, queue, queueMutex, &tile, 1, 8 * TILE_BYTE_SIZE)
+            == CelVulkanStageResult::GpuUncertain);
+        assert(workspace->gpuUncertain() && workspace->gpuDirty() && workspace->readbackPending());
+        assert(workspace->save() == GpuSaveResult::GpuUncertain);
+        workspace.reset(); std::filesystem::remove_all(root);
     }
     clean();
     std::cout << "animation Vulkan batch failure/lifetime tests passed\n";

@@ -36,6 +36,8 @@ public:
     }
     TrackId track() const { return workspace_->track(); }
     Frame frame() const { return workspace_->frame(); }
+    std::uint32_t width() const { return workspace_->width(); }
+    std::uint32_t height() const { return workspace_->height(); }
     bool activeCel(ResolvedCel& out) const { return workspace_->activeCel(out); }
     bool gpuDirty() const { return dirtyCount_ != 0; }
     bool workspaceDirty() const { return workspace_->dirty(); }
