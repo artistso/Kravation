@@ -220,7 +220,7 @@ void LayerDocument::shutdown() {
     inflightCv_.notify_all();
     undo_.stopWaiting();
     if (vk_ != nullptr && vk_->device != VK_NULL_HANDLE && (submitted_ || readbackActive_)) {
-        vkDeviceWaitIdle(vk_->device);
+        vk_->queueSync.waitDeviceIdle(vk_->device);
     }
     if (worker_.joinable()) {
         worker_.join();
@@ -235,7 +235,7 @@ void LayerDocument::shutdown() {
         return;
     }
     VkDevice device = vk_->device;
-    vkDeviceWaitIdle(device);
+    vk_->queueSync.waitDeviceIdle(device);
     for (SparseRasterLayer& layer : layers_) {
         layer.tiles.clear();
     }
@@ -895,7 +895,7 @@ int LayerDocument::submit(VulkanContext& vk, VkCommandBuffer cmd, int eglFenceFd
         .signalSemaphoreCount = doneSem_ != VK_NULL_HANDLE ? 1u : 0u,
         .pSignalSemaphores = doneSem_ != VK_NULL_HANDLE ? &doneSem_ : nullptr,
     };
-    if (vkQueueSubmit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) {
+    if (vk.queueSync.submit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) {
         LOGE("Tile submit failed");
         if (job.serial != 0) {
             undo_.appendReadback(job.serial, {}, true);

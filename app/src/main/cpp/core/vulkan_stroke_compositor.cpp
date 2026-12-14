@@ -565,7 +565,7 @@ int VulkanStrokeCompositor::commitStroke(
         .pSignalSemaphores = (vkCtx.commitDoneSemaphore != VK_NULL_HANDLE) ? &vkCtx.commitDoneSemaphore : nullptr,
     };
 
-    if (vkQueueSubmit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
+    if (vkCtx.queueSync.submit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
         LOGE("vkQueueSubmit failed in commitStroke");
         return -1;
     }
@@ -667,7 +667,7 @@ int VulkanStrokeCompositor::clearCanvas(
         .pSignalSemaphores = (vkCtx.commitDoneSemaphore != VK_NULL_HANDLE) ? &vkCtx.commitDoneSemaphore : nullptr,
     };
 
-    if (vkQueueSubmit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
+    if (vkCtx.queueSync.submit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
         return -1;
     }
 

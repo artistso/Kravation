@@ -22,7 +22,8 @@ public:
 
 // Synchronous, single-use bridge from cel storage to private Vulkan images.
 // Must run on a worker, never on a render/input thread. All queue submitters
-// must use the SAME external mutex, including the eventual app renderer. The
+// must use the SAME external mutex; when integrated with the Android renderer,
+// this must be VulkanContext::queueSync.mutex(). This is not integrated yet. The
 // publisher controls renderer-thread publication and retirement. The device,
 // queue, mutex, publisher and optional cancel flag must outlive this object.
 // Cancellation is best effort: once install begins it may be too late; waiting

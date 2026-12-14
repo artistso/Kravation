@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/vulkan_queue_sync.h"
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_android.h>
 #include <cstdint>
@@ -14,6 +15,10 @@ public:
 
     uint32_t graphicsComputeQueueFamily = 0;
     VkQueue graphicsComputeQueue = VK_NULL_HANDLE;
+    // Every host submitter to this queue, including cel workers, must use this
+    // same lock. Command pools, shared semaphores and GPU dependencies still
+    // require their own synchronization. Stop workers before device teardown.
+    VulkanQueueSync queueSync;
     VkCommandPool commandPool = VK_NULL_HANDLE;
 
     // Reusable semaphore for importing OpenGL ES front-buffer stroke commit fences

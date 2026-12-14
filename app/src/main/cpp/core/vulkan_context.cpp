@@ -392,7 +392,7 @@ void VulkanContext::endSingleTimeCommands(VkCommandBuffer cmdBuf, VkSemaphore wa
     VkFence fence = VK_NULL_HANDLE;
     vkCreateFence(device, &fenceInfo, nullptr, &fence);
 
-    vkQueueSubmit(graphicsComputeQueue, 1, &submitInfo, fence);
+    queueSync.submit(graphicsComputeQueue, 1, &submitInfo, fence);
     vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
 
     vkDestroyFence(device, fence, nullptr);
@@ -401,7 +401,7 @@ void VulkanContext::endSingleTimeCommands(VkCommandBuffer cmdBuf, VkSemaphore wa
 
 void VulkanContext::destroy() {
     if (device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device);
+        queueSync.waitDeviceIdle(device);
 
         if (commitDoneSemaphore != VK_NULL_HANDLE) {
             vkDestroySemaphore(device, commitDoneSemaphore, nullptr);

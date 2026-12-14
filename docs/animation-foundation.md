@@ -239,8 +239,10 @@ save/reopen. Mock tests exercise allocation/fence and retirement ownership.
 The publisher remains a **trusted, unintegrated app boundary**: it must marshal to
 the render owner, atomically transfer ownership, preserve old images until all
 GPU readers finish, and make no changes on refusal. All submitters on the queue
-must share the same mutex; the existing app renderer does not yet do that. The
-bridge performs synchronous file I/O and waits, so never run it on the touch or
+must share the same mutex. The app renderer now uses `VulkanContext::queueSync`;
+any future cel integration must supply its `mutex()` to the sink and lock it
+around readback batch submission. The bridge performs synchronous file I/O and
+waits, so never run it on the touch or
 render threads. The experimental store still needs single-writer coordination,
 ID allocation, undo and recovery. There is no app compositor or stroke
 readback integration, JNI, Android GPU/lifecycle tests, or independent-cel UI.
@@ -358,6 +360,22 @@ real drawing input or project lifecycle is protected by it. Destroying the gate
 also does not save edits. Host failure-injection tests and an offscreen Vulkan
 stroke/save/reopen test exercise the protocol, not real-device safety. Do not
 put user artwork in the experimental cel store yet.
+
+## Shared renderer queue synchronization
+
+The live painting renderer, effects, fallback compositor and Vulkan context now
+serialize their host queue submissions using the same `VulkanQueueSync` mutex;
+its device-idle helper uses that mutex as well. A future cel worker can share
+this mutex with its existing upload sink and readback submission. A multithreaded
+mock test checks non-overlap and error propagation; software Vulkan also runs
+concurrent renderer-style and cel-style submissions with validation enabled.
+
+This protects **host access to the one queue only**. It does not order or freeze
+GPU image access, synchronize GLES, protect command pools or shared semaphores,
+retain resources, solve worker/renderer lock ordering, or prevent teardown while
+a worker is still alive. Future integration must stop and join workers before
+shutdown and avoid holding locks needed by workers while waiting for them. The
+live canvas is not connected to the cel store and device testing is still needed.
 
 ## First cel drawing slice: offscreen integration test
 

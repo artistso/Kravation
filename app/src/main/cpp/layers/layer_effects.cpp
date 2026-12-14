@@ -219,7 +219,7 @@ bool LayerDocument::beginEffectSession(VulkanContext& vk) {
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd_,
     };
-    if (vkQueueSubmit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) {
+    if (vk.queueSync.submit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) {
         destroyImage(sessionSrc_);
         return false;
     }
@@ -623,7 +623,7 @@ bool LayerDocument::updateFilterPreview(
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd_,
     };
-    if (vkQueueSubmit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) return false;
+    if (vk.queueSync.submit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) return false;
     submitted_ = true;
     vkWaitForFences(vk.device, 1, &fence_, VK_TRUE, UINT64_MAX);
     vkResetFences(vk.device, 1, &fence_);
@@ -712,7 +712,7 @@ bool LayerDocument::applyLiquifyStep(
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd_,
     };
-    if (vkQueueSubmit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) return false;
+    if (vk.queueSync.submit(vk.graphicsComputeQueue, 1, &submitInfo, fence_) != VK_SUCCESS) return false;
     submitted_ = true;
     vkWaitForFences(vk.device, 1, &fence_, VK_TRUE, UINT64_MAX);
     vkResetFences(vk.device, 1, &fence_);

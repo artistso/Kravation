@@ -7,6 +7,7 @@
 #include "animation/cel_workspace_session.h"
 #include "animation/cel_gpu_workspace.h"
 #include "layers/tile_types.h"
+#include "core/vulkan_queue_sync.h"
 #include <vulkan/vulkan.h>
 #include <cassert>
 #include <cstdio>
@@ -19,7 +20,7 @@
 #include <vector>
 
 using namespace animation;
-static unsigned errors = 0;
+static std::atomic_uint errors{0};
 static VKAPI_ATTR VkBool32 VKAPI_CALL diagnostic(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
     if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
@@ -345,6 +346,31 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     cel.reset(); // all consumers have completed
 }
 
+// Exercise the same mutex from renderer-style and cel-style submitters with
+// real Vulkan validation enabled. Fence waits happen outside the queue lock.
+static void testSharedQueue(VkDevice device, VkQueue queue) {
+    VulkanQueueSync sync;
+    std::atomic_bool ok{true};
+    auto worker = [&](bool renderer) {
+        for (int i = 0; i < 40; ++i) {
+            VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            VkFence fence{};
+            if (vkCreateFence(device, &fi, nullptr, &fence) != VK_SUCCESS) { ok = false; return; }
+            VkSubmitInfo info{}; info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            VkResult result;
+            if (renderer) result = sync.submit(queue, 1, &info, fence);
+            else { std::lock_guard<std::mutex> lock(sync.mutex()); result = vkQueueSubmit(queue, 1, &info, fence); }
+            if (result != VK_SUCCESS) { ok = false; vkDestroyFence(device, fence, nullptr); return; }
+            result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+            if (result != VK_SUCCESS) { ok = false; return; } // don't destroy potentially in-use fence
+            vkDestroyFence(device, fence, nullptr);
+        }
+    };
+    std::thread first(worker, true), second(worker, false);
+    first.join(); second.join(); assert(ok.load());
+    assert(sync.waitDeviceIdle(device) == VK_SUCCESS);
+}
+
 // Offscreen vertical slice using the production stroke-commit shader. The stroke
 // image is synthesized here; GLES front-buffer and real input are not involved.
 static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
@@ -587,6 +613,7 @@ int main(int argc, char** argv) {
         assert(pending.initialize(physical, device, family, 256, 256, 1, 64u * 1024u * 1024u) == VK_SUCCESS);
         assert(pending.stage(0, 0, src, TILE_BYTE_SIZE) && pending.submit(queue) == VK_SUCCESS);
     }
+    testSharedQueue(device, queue);
     testStorageToGpu(physical, device, family, queue, pool, src);
     testPublication(physical, device, family, queue, pool, src);
     testComposite(physical, device, family, queue, pool, argv[1]);
