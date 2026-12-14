@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/submit_fence_state.h"
 #include <android/asset_manager.h>
 #include <vulkan/vulkan.h>
 #include <cstdint>
@@ -19,6 +20,8 @@ private:
 
     VkCommandBuffer cmdBuf_ = VK_NULL_HANDLE;
     VkFence submitFence_ = VK_NULL_HANDLE;
+    SubmitFenceState submission_;
+    bool retireSubmission(VkDevice device);
 
     VkFramebuffer cachedFramebuffer_ = VK_NULL_HANDLE;
     VkImageView cachedCanvasView_ = VK_NULL_HANDLE;
@@ -37,12 +40,13 @@ public:
     static constexpr int kInteropFailure = -2;
     bool initialize(const VulkanContext& vkCtx, AAssetManager* assetManager);
     bool isReady() const { return pipeline_ != VK_NULL_HANDLE; }
-    void invalidateCachedFramebuffers(VkDevice device);
+    // False means GPU use could not be retired; borrowed images must stay alive.
+    bool invalidateCachedFramebuffers(VkDevice device);
 
     // Zero-copy Vulkan compositing pass: waits on OpenGL ES `eglFenceFd`, blends `activeStroke`
     // (RGBA16F premultiplied) onto `committedCanvas`, and returns an exported Android sync FD
-    // (-1 for the existing no-fd paths; kInteropFailure if EGL fence import and
-    // CPU fallback both fail). Other legacy failure paths can still return -1.
+    // (-1 only after successful synchronous completion, kInteropFailure on
+    // detected errors). A returned fd transfers to the caller.
     // `masterOpacity` is applied once so overlapping stamps cannot build past the brush opacity.
     int commitStroke(
         VulkanContext& vkCtx,

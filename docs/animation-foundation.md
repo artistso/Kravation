@@ -408,6 +408,26 @@ a current, healthy GL context; host tests exercise control flow, not EGL drivers
 or context-loss behavior. The normal successful path still uses an asynchronous
 native fence.
 
+## Fallback compositor submission checks
+
+The full-canvas fallback compositor now checks command-buffer reset/begin/end,
+fence reset, queue submit and the synchronous completion wait. It returns a
+failure sentinel instead of treating those errors as a completed no-fd path;
+JNI latches a GPU fault and avoids continuing the current render operation.
+Canvas layout is marked initialized only after a successful submit.
+
+A small single-owner state tracks whether its reusable fence has a successful
+submission pending. A failed queue submit or wait makes that state uncertain;
+the code will not wait on a reset fence that may never have been submitted.
+It refuses to release the fallback framebuffer/shared surfaces when completion
+cannot be proved. If engine destruction encounters that uncertainty, it retains
+the engine, its resources and worker until process exit rather than freeing
+potentially in-use resources. This deliberate leak is not a recovery mechanism,
+and driver/context teardown outside the app's control remains unproven. Host
+state-machine tests cover the decision logic; Android compositor failure injection
+and lifecycle tests have not been performed. Other rendering paths, GLES context
+loss, compositor initialization and device-wide teardown are not fully guarded.
+
 ## GLES-to-Vulkan native fence import fallback
 
 The Vulkan handoff now distinguishes a successful semaphore import from a
@@ -423,8 +443,7 @@ block the GL thread indefinitely if the driver never signals.
 
 Host tests exercise ownership and branch decisions, not a real Android EGL/Vulkan
 import, the complete live submission path, or driver and lifecycle failure
-injection. Other fallback-compositor submit/fence error paths still conflate
-failure with a no-fd result, and device loss and teardown remain unresolved.
+injection. Device loss and teardown beyond the fallback compositor remain unresolved.
 This does not connect cel storage to the live canvas or make it safe for artwork.
 
 ## Vulkan-to-GLES native fence wait fallback
@@ -441,9 +460,8 @@ Host tests cover fd ownership, control flow and rejection of a non-sync file;
 they do not exercise real EGL, a real Android sync file or GPU fault injection.
 
 This does **not** complete the wider cross-API contract. In particular, the
-existing `-1` producer result conflates already-completed work with some other
-failures, and not all Vulkan fallback-compositor wait/submit errors are
-propagated. EGL success does not prove the context stays healthy. Device
+other producer paths may still conflate completed work with errors. EGL success
+does not prove the context stays healthy. Device
 loss, teardown/resource lifetime and Android lifecycle/failure tests remain open.
 Do not entrust real cel artwork to the experimental path.
 

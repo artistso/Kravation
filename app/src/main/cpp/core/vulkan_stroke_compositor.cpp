@@ -312,9 +312,16 @@ bool VulkanStrokeCompositor::initialize(const VulkanContext& vkCtx, AAssetManage
     return true;
 }
 
-void VulkanStrokeCompositor::invalidateCachedFramebuffers(VkDevice device) {
+bool VulkanStrokeCompositor::retireSubmission(VkDevice device) {
+    return submission_.retire([&] {
+        return device != VK_NULL_HANDLE && submitFence_ != VK_NULL_HANDLE &&
+            vkWaitForFences(device, 1, &submitFence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    });
+}
+
+bool VulkanStrokeCompositor::invalidateCachedFramebuffers(VkDevice device) {
+    if (!retireSubmission(device)) return false;
     if (device != VK_NULL_HANDLE && cachedFramebuffer_ != VK_NULL_HANDLE) {
-        vkWaitForFences(device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
         vkDestroyFramebuffer(device, cachedFramebuffer_, nullptr);
     }
     cachedFramebuffer_ = VK_NULL_HANDLE;
@@ -322,6 +329,7 @@ void VulkanStrokeCompositor::invalidateCachedFramebuffers(VkDevice device) {
     cachedStrokeView_ = VK_NULL_HANDLE;
     cachedWidth_ = 0;
     cachedHeight_ = 0;
+    return true;
 }
 
 bool VulkanStrokeCompositor::ensureTargetsBound(
@@ -358,7 +366,7 @@ bool VulkanStrokeCompositor::ensureTargetsBound(
         return true;
     }
 
-    invalidateCachedFramebuffers(device);
+    if (!invalidateCachedFramebuffers(device)) return false;
 
     VkFramebufferCreateInfo fbInfo = {
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -409,7 +417,7 @@ int VulkanStrokeCompositor::commitStroke(
     }
 
     // Ensure previous submission using cmdBuf_ has retired before resetting.
-    if (vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    if (!retireSubmission(vkCtx.device)) {
         if (eglFenceFd >= 0) close(eglFenceFd);
         return kInteropFailure;
     }
@@ -423,14 +431,13 @@ int VulkanStrokeCompositor::commitStroke(
     if (imported == NativeFenceImport::Failed) return kInteropFailure;
     const bool hasWaitSem = imported == NativeFenceImport::SemaphoreWait;
 
-    vkResetFences(vkCtx.device, 1, &submitFence_);
-    vkResetCommandBuffer(cmdBuf_, 0);
+    if (vkResetCommandBuffer(cmdBuf_, 0) != VK_SUCCESS) return kInteropFailure;
 
     VkCommandBufferBeginInfo beginInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    vkBeginCommandBuffer(cmdBuf_, &beginInfo);
+    if (vkBeginCommandBuffer(cmdBuf_, &beginInfo) != VK_SUCCESS) return kInteropFailure;
 
     uint32_t foreignFamily = vkCtx.hasForeignQueueFamily
         ? VK_QUEUE_FAMILY_FOREIGN_EXT
@@ -558,8 +565,7 @@ int VulkanStrokeCompositor::commitStroke(
         2, releaseBarriers
     );
 
-    vkEndCommandBuffer(cmdBuf_);
-    committedCanvas.vkInitializedLayout = true;
+    if (vkEndCommandBuffer(cmdBuf_) != VK_SUCCESS) return kInteropFailure;
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submitInfo = {
@@ -573,16 +579,16 @@ int VulkanStrokeCompositor::commitStroke(
         .pSignalSemaphores = (vkCtx.commitDoneSemaphore != VK_NULL_HANDLE) ? &vkCtx.commitDoneSemaphore : nullptr,
     };
 
-    if (vkCtx.queueSync.submit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
-        LOGE("vkQueueSubmit failed in commitStroke");
-        return -1;
+    if (vkResetFences(vkCtx.device, 1, &submitFence_) != VK_SUCCESS) return kInteropFailure;
+    const VkResult submitted = vkCtx.queueSync.submit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_);
+    submission_.submitted(submitted == VK_SUCCESS);
+    if (submitted != VK_SUCCESS) {
+        LOGE("vkQueueSubmit failed in commitStroke (%d)", static_cast<int>(submitted));
+        return kInteropFailure;
     }
-
+    committedCanvas.vkInitializedLayout = true;
     int vkDoneFd = vkCtx.exportSemaphoreSyncFd(vkCtx.commitDoneSemaphore);
-    if (vkDoneFd < 0) {
-        // Fallback when driver does not support exporting SYNC_FD: wait on GPU fence
-        vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
-    }
+    if (vkDoneFd < 0 && !retireSubmission(vkCtx.device)) return kInteropFailure;
     return vkDoneFd;
 }
 
@@ -596,7 +602,7 @@ int VulkanStrokeCompositor::clearCanvas(
         return kInteropFailure;
     }
 
-    if (vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    if (!retireSubmission(vkCtx.device)) {
         if (eglFenceFd >= 0) close(eglFenceFd);
         return kInteropFailure;
     }
@@ -604,14 +610,13 @@ int VulkanStrokeCompositor::clearCanvas(
     if (imported == NativeFenceImport::Failed) return kInteropFailure;
     const bool hasWaitSem = imported == NativeFenceImport::SemaphoreWait;
 
-    vkResetFences(vkCtx.device, 1, &submitFence_);
-    vkResetCommandBuffer(cmdBuf_, 0);
+    if (vkResetCommandBuffer(cmdBuf_, 0) != VK_SUCCESS) return kInteropFailure;
 
     VkCommandBufferBeginInfo beginInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    vkBeginCommandBuffer(cmdBuf_, &beginInfo);
+    if (vkBeginCommandBuffer(cmdBuf_, &beginInfo) != VK_SUCCESS) return kInteropFailure;
 
     uint32_t foreignFamily = vkCtx.hasForeignQueueFamily
         ? VK_QUEUE_FAMILY_FOREIGN_EXT
@@ -666,8 +671,7 @@ int VulkanStrokeCompositor::clearCanvas(
         1, &releaseBarrier
     );
 
-    vkEndCommandBuffer(cmdBuf_);
-    committedCanvas.vkInitializedLayout = true;
+    if (vkEndCommandBuffer(cmdBuf_) != VK_SUCCESS) return kInteropFailure;
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submitInfo = {
@@ -681,14 +685,17 @@ int VulkanStrokeCompositor::clearCanvas(
         .pSignalSemaphores = (vkCtx.commitDoneSemaphore != VK_NULL_HANDLE) ? &vkCtx.commitDoneSemaphore : nullptr,
     };
 
-    if (vkCtx.queueSync.submit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_) != VK_SUCCESS) {
-        return -1;
-    }
-
+    if (vkResetFences(vkCtx.device, 1, &submitFence_) != VK_SUCCESS) return kInteropFailure;
+    const VkResult submitted = vkCtx.queueSync.submit(vkCtx.graphicsComputeQueue, 1, &submitInfo, submitFence_);
+    submission_.submitted(submitted == VK_SUCCESS);
+    if (submitted != VK_SUCCESS) return kInteropFailure;
+    committedCanvas.vkInitializedLayout = true;
     int vkDoneFd = vkCtx.exportSemaphoreSyncFd(vkCtx.commitDoneSemaphore);
-    // Clear is not on the stroke hot path. Wait here so the sparse-tile compositor,
-    // which submits on the same queue, cannot sample the canvas mid-clear.
-    vkWaitForFences(vkCtx.device, 1, &submitFence_, VK_TRUE, UINT64_MAX);
+    // Clear stays synchronous so later compositor work cannot sample mid-clear.
+    if (!retireSubmission(vkCtx.device)) {
+        if (vkDoneFd >= 0) close(vkDoneFd);
+        return kInteropFailure;
+    }
     return vkDoneFd;
 }
 
@@ -696,7 +703,7 @@ void VulkanStrokeCompositor::destroy(VkDevice device) {
     if (device == VK_NULL_HANDLE) {
         return;
     }
-    invalidateCachedFramebuffers(device);
+    if (!invalidateCachedFramebuffers(device)) return;
 
     if (submitFence_ != VK_NULL_HANDLE) {
         vkDestroyFence(device, submitFence_, nullptr);

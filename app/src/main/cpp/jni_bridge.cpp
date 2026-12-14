@@ -109,7 +109,9 @@ struct ArtEngineContext {
         }
 
         if (needsCreate) {
-            vkCompositor.invalidateCachedFramebuffers(vulkan.device);
+            if (!vkCompositor.invalidateCachedFramebuffers(vulkan.device)) {
+                document.reportInteropFailure(); return false;
+            }
             if (!activeStrokeSurface.create(canvasW, canvasH, vulkan)) {
                 return false;
             }
@@ -1026,7 +1028,11 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeReleaseGlResources
     auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
     if (!ctx) return;
     std::lock_guard<std::mutex> lock(ctx->mutex);
-    ctx->vkCompositor.invalidateCachedFramebuffers(ctx->vulkan.device);
+    if (!ctx->vkCompositor.invalidateCachedFramebuffers(ctx->vulkan.device)) {
+        ctx->document.reportInteropFailure();
+        LOGE("Cannot retire fallback compositor; retaining shared surfaces");
+        return;
+    }
     ctx->activeStrokeSurface.destroy(ctx->vulkan.device);
     ctx->committedCanvasSurface.destroy(ctx->vulkan.device);
     ctx->glesRenderer.destroyGl();
@@ -1042,6 +1048,13 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDestroyEngine(
     if (!ctx) return;
     {
         std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (!ctx->vkCompositor.invalidateCachedFramebuffers(ctx->vulkan.device)) {
+            ctx->document.reportInteropFailure();
+            // Keep the entire engine/device alive: the uncertain submission may
+            // still refer to its surfaces and resources. Process exit reclaims it.
+            LOGE("Cannot prove fallback submission complete; retaining engine until process exit");
+            return;
+        }
         ctx->document.shutdown();
         ctx->vkCompositor.destroy(ctx->vulkan.device);
         ctx->activeStrokeSurface.destroy(ctx->vulkan.device);
