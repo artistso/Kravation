@@ -1,5 +1,6 @@
 #include "layers/layer_document.h"
 #include "layers/flipbook_preview.h"
+#include "layers/flipbook_sequence_guard.h"
 
 #include "core/vulkan_context.h"
 #include "interop/ahb_interop.h"
@@ -2000,6 +2001,34 @@ bool LayerDocument::exportPng(const std::string& pngPath) {
 bool LayerDocument::exportFlipbookFramePng(uint32_t layerId, const std::string& expectedDirectory, const std::string& pngPath) {
     if (!store_.isOpen() || expectedDirectory.empty() || store_.directory() != expectedDirectory ||
         layerId == 0 || flipbookLayer_ != layerId) return false;
+    waitForWorkerIdle();
+    if (!store_.flush()) return false;
+    return store_.exportFlipbookFramePng(layerId, pngPath);
+}
+
+bool LayerDocument::checkFlipbookSequence(const std::string& expectedDirectory,
+    const std::vector<uint32_t>& frameIds, uint32_t generation) const {
+    if (!store_.isOpen() || expectedDirectory.empty() || store_.directory() != expectedDirectory ||
+        frameIds.empty() || frameIds.size() > static_cast<size_t>(kMaxDocumentLayers)) return false;
+    std::vector<uint32_t> actual;
+    actual.reserve(layers_.size());
+    for (const auto& layer : layers_) actual.push_back(layer.layerId);
+    return flipbookSequenceMatches(actual, frameIds, flipbookLayer_, generation_, generation);
+}
+
+bool LayerDocument::prepareFlipbookSequence(const std::string& expectedDirectory,
+    const std::vector<uint32_t>& frameIds, uint32_t& generation) {
+    if (!checkFlipbookSequence(expectedDirectory, frameIds, generation_)) return false;
+    waitForWorkerIdle();
+    if (!store_.flush()) return false;
+    generation = generation_;
+    return true;
+}
+
+bool LayerDocument::exportFlipbookSequenceFramePng(uint32_t layerId, const std::string& expectedDirectory,
+    const std::vector<uint32_t>& frameIds, uint32_t generation, const std::string& pngPath) {
+    if (!checkFlipbookSequence(expectedDirectory, frameIds, generation) ||
+        std::find(frameIds.begin(), frameIds.end(), layerId) == frameIds.end()) return false;
     waitForWorkerIdle();
     if (!store_.flush()) return false;
     return store_.exportFlipbookFramePng(layerId, pngPath);

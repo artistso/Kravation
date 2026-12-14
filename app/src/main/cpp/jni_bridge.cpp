@@ -343,6 +343,22 @@ int linearPremulToArgb(float r, float g, float b, float a) {
 
 } // namespace
 
+// Copy only bounded layer IDs across JNI; pixel data stays native.
+static bool readFlipbookSequenceIds(JNIEnv* env, jintArray array, std::vector<uint32_t>& out) {
+    if (!array) return false;
+    const jsize count = env->GetArrayLength(array);
+    if (count <= 0 || count > kMaxDocumentLayers) return false;
+    jint values[kMaxDocumentLayers];
+    env->GetIntArrayRegion(array, 0, count, values);
+    if (env->ExceptionCheck()) return false;
+    out.clear(); out.reserve(static_cast<size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        if (values[i] <= 0) return false;
+        out.push_back(static_cast<uint32_t>(values[i]));
+    }
+    return true;
+}
+
 extern "C" {
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
@@ -1285,6 +1301,55 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportFlipbookFram
     if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
         ctx->document.isEffectSessionActive()) return JNI_FALSE;
     return ctx->document.exportFlipbookFramePng(static_cast<uint32_t>(layerId), expectedDirectory, path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativePrepareFlipbookSequence(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring directory, jintArray ids
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    std::vector<uint32_t> frameIds;
+    if (!ctx || directory == nullptr || !readFlipbookSequenceIds(env, ids, frameIds)) return -1;
+    const std::string expectedDirectory = jstringToUtf(env, directory);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
+        ctx->document.isEffectSessionActive()) return -1;
+    uint32_t generation = 0;
+    return ctx->document.prepareFlipbookSequence(expectedDirectory, frameIds, generation)
+        ? static_cast<jlong>(generation) : -1;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeExportFlipbookSequenceFrame(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring directory, jintArray ids,
+    jlong generation, jint layerId, jstring dest
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    std::vector<uint32_t> frameIds;
+    if (!ctx || directory == nullptr || dest == nullptr || layerId <= 0 || generation < 0 ||
+        static_cast<uint64_t>(generation) > UINT32_MAX || !readFlipbookSequenceIds(env, ids, frameIds)) return JNI_FALSE;
+    const std::string expectedDirectory = jstringToUtf(env, directory);
+    const std::string path = jstringToUtf(env, dest);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
+        ctx->document.isEffectSessionActive()) return JNI_FALSE;
+    return ctx->document.exportFlipbookSequenceFramePng(static_cast<uint32_t>(layerId), expectedDirectory,
+        frameIds, static_cast<uint32_t>(generation), path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeCheckFlipbookSequence(
+    JNIEnv* env, jobject /*thiz*/, jlong handle, jstring directory, jintArray ids, jlong generation
+) {
+    auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
+    std::vector<uint32_t> frameIds;
+    if (!ctx || directory == nullptr || generation < 0 || static_cast<uint64_t>(generation) > UINT32_MAX ||
+        !readFlipbookSequenceIds(env, ids, frameIds)) return JNI_FALSE;
+    const std::string expectedDirectory = jstringToUtf(env, directory);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->strokeOpen || !ctx->document.gpuReady() || ctx->document.needsRestore() ||
+        ctx->document.isEffectSessionActive()) return JNI_FALSE;
+    return ctx->document.checkFlipbookSequence(expectedDirectory, frameIds, static_cast<uint32_t>(generation)) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL

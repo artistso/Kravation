@@ -350,6 +350,22 @@ class NativeRendererBridge(assetManager: AssetManager) {
             h != 0L && nativeExportFlipbookFramePng(h, layerId, directory, destPath)
         }
 
+    fun prepareFlipbookSequence(directory: String, ids: IntArray): Long = synchronized(frameExportLifetimeLock) {
+        val h = nativeHandle
+        if (h != 0L) nativePrepareFlipbookSequence(h, directory, ids) else -1L
+    }
+
+    fun exportFlipbookSequenceFrame(directory: String, ids: IntArray, generation: Long, id: Int, dest: String): Boolean =
+        synchronized(frameExportLifetimeLock) {
+            val h = nativeHandle
+            h != 0L && nativeExportFlipbookSequenceFrame(h, directory, ids, generation, id, dest)
+        }
+
+    fun checkFlipbookSequence(directory: String, ids: IntArray, generation: Long): Boolean = synchronized(frameExportLifetimeLock) {
+        val h = nativeHandle
+        h != 0L && nativeCheckFlipbookSequence(h, directory, ids, generation)
+    }
+
     fun exportPng(destPath: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeExportPng(h, destPath)
@@ -619,6 +635,9 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeExportArtdoc(handle: Long, destPath: String): Boolean
     private external fun nativeExportPng(handle: Long, destPath: String): Boolean
     private external fun nativeExportFlipbookFramePng(handle: Long, layerId: Int, directory: String, destPath: String): Boolean
+    private external fun nativePrepareFlipbookSequence(handle: Long, directory: String, ids: IntArray): Long
+    private external fun nativeExportFlipbookSequenceFrame(handle: Long, directory: String, ids: IntArray, generation: Long, id: Int, dest: String): Boolean
+    private external fun nativeCheckFlipbookSequence(handle: Long, directory: String, ids: IntArray, generation: Long): Boolean
     private external fun nativeExportDirectory(handle: Long, directory: String, destPath: String): Boolean
     private external fun nativeImportArtdoc(handle: Long, zipPath: String, destDirectory: String): Boolean
     private external fun nativeBeginImageImport(

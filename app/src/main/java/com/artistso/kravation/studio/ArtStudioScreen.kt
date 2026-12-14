@@ -137,7 +137,11 @@ import com.artistso.kravation.ui.HiveText
 import com.artistso.kravation.ui.HivePanelBrush
 import com.artistso.kravation.ui.HiveRaised
 import com.artistso.kravation.ui.HiveSelected
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -175,6 +179,10 @@ fun ArtStudioScreen(
     var retiring by remember { mutableStateOf(false) }
     var exportingFrame by remember { mutableStateOf(false) }
     var pendingFrameExport by rememberSaveable(project.directory.absolutePath) { mutableIntStateOf(0) }
+    var pendingSequenceFrames by rememberSaveable(project.directory.absolutePath) { mutableStateOf(intArrayOf()) }
+    var sequenceJob by remember { mutableStateOf<Job?>(null) }
+    var sequenceProgress by remember { mutableIntStateOf(0) }
+    var sequenceTotal by remember { mutableIntStateOf(0) }
     var flipbookOpen by remember { mutableStateOf(false) }
     var flipbookPlaying by remember { mutableStateOf(false) }
     var flipbookOnion by remember { mutableStateOf(false) }
@@ -299,7 +307,8 @@ fun ArtStudioScreen(
 
     BackHandler(enabled = retiring || exportingFrame || ui.debugOpen || ui.popover != null || quickChoice != null || hiveExpanded || flipbookOpen) {
         when {
-            retiring || exportingFrame -> Unit
+            retiring -> Unit
+            exportingFrame -> sequenceJob?.cancel() ?: Unit
             ui.debugOpen -> ui = ui.copy(debugOpen = false)
             ui.effectActive -> closeEffectSession(commit = false)
             ui.popover != null -> ui = ui.copy(popover = null)
@@ -366,6 +375,38 @@ fun ArtStudioScreen(
         }
     }
 
+    val exportFlipbookSequence = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val ids = pendingSequenceFrames
+        pendingSequenceFrames = intArrayOf()
+        if (uri == null || ids.isEmpty()) return@rememberLauncherForActivityResult
+        val view = canvasView
+        if (view == null || !view.beginFlipbookFrameExport()) {
+            notice = "Canvas busy"
+            return@rememberLauncherForActivityResult
+        }
+        exportingFrame = true
+        sequenceProgress = 0
+        sequenceTotal = ids.size
+        sequenceJob = scope.launch {
+            try {
+                if (!writeFlipbookSequenceZip(context, nativeBridge, project.directory.absolutePath, ids, uri) {
+                    sequenceProgress = it
+                }) {
+                    notice = "Sequence export failed"
+                    KravationDebugger.log(DiagnosticLogBuffer.Level.ERROR, "Storage", "Flipbook sequence export failed")
+                } else notice = null
+            } catch (cancelled: CancellationException) {
+                notice = "Sequence cancelled"
+                throw cancelled
+            } finally {
+                view.endFlipbookFrameExport()
+                exportingFrame = false
+                sequenceJob = null
+                sequenceTotal = 0
+            }
+        }
+    }
+
     fun leave() {
         if (retiring || exportingFrame) return
         stopFlipbookPlayback()
@@ -386,6 +427,7 @@ fun ArtStudioScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
+                sequenceJob?.cancel()
                 stopFlipbookPlayback()
                 val webp = encodeThumbnail(nativeBridge)
                 if (!nativeBridge.flushPendingSaves(webp)) {
@@ -914,6 +956,15 @@ fun ArtStudioScreen(
                         exportFlipbookFrame.launch("${project.manifest.title}-frame-$number.png")
                     }
                 },
+                onExportSequence = {
+                    stopFlipbookPlayback()
+                    val frames = flipbookFrames(layers)
+                    if (canvasView?.canExportFlipbookFrame() != true || frames.isEmpty()) notice = "Canvas busy"
+                    else {
+                        pendingSequenceFrames = frames.map { it.id }.toIntArray()
+                        exportFlipbookSequence.launch("${project.manifest.title}-frames.zip")
+                    }
+                },
                 onClose = { closeFlipbook() },
             )
         }
@@ -922,13 +973,15 @@ fun ArtStudioScreen(
         }
         if (retiring) Box(Modifier.fillMaxSize().pointerInteropFilter { true })
         if (exportingFrame) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .35f)).pointerInteropFilter { true },
-                contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .35f)).pointerInteropFilter { true })
                 Column(Modifier.clip(HivePanelShape).background(HivePanelBrush).border(1.dp, HiveLine, HivePanelShape)
                     .padding(horizontal = 22.dp, vertical = 18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     CircularProgressIndicator(color = HiveGold, modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
-                    Text("EXPORTING FRAME", color = HiveText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    val label = if (sequenceTotal > 0) "EXPORTING $sequenceProgress / $sequenceTotal" else "EXPORTING FRAME"
+                    Text(label, color = HiveText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    if (sequenceTotal > 0) TextButton(onClick = { sequenceJob?.cancel() }) { Text("Cancel", color = HiveGold) }
                 }
             }
         }
@@ -1259,6 +1312,48 @@ private suspend fun writeFlipbookFramePng(
             cache.delete()
         }
     }.getOrDefault(false)
+}
+
+private suspend fun writeFlipbookSequenceZip(
+    context: android.content.Context, bridge: NativeRendererBridge, directory: String,
+    ids: IntArray, uri: Uri, onProgress: (Int) -> Unit,
+): Boolean = withContext(Dispatchers.IO) {
+    var archive: File? = null
+    var frame: File? = null
+    try {
+        val archiveFile = File.createTempFile("kravation-sequence-", ".zip", context.cacheDir)
+        archive = archiveFile
+        val frameFile = File.createTempFile("kravation-sequence-frame-", ".png", context.cacheDir)
+        frame = frameFile
+        val generation = bridge.prepareFlipbookSequence(directory, ids)
+        if (generation < 0) return@withContext false
+        val built = buildFlipbookSequenceZip(archiveFile, frameFile, ids,
+            renderFrame = { id, file -> bridge.exportFlipbookSequenceFrame(directory, ids, generation, id, file.absolutePath) },
+            validateSnapshot = { bridge.checkFlipbookSequence(directory, ids, generation) },
+            onProgress = { count -> withContext(Dispatchers.Main) { onProgress(count) } },
+        )
+        if (!built) return@withContext false
+        currentCoroutineContext().ensureActive()
+        context.contentResolver.openOutputStream(uri, "wt")?.use { output ->
+            archiveFile.inputStream().buffered().use { input ->
+                val buffer = ByteArray(128 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                }
+            }
+            true
+        } ?: false
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    } finally {
+        archive?.delete()
+        frame?.delete()
+    }
 }
 
 private suspend fun writePng(context: android.content.Context, bridge: NativeRendererBridge, uri: Uri): Boolean {

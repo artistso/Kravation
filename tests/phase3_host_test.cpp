@@ -1,5 +1,6 @@
 #include "layers/slab_allocator.h"
 #include "layers/flipbook_preview.h"
+#include "layers/flipbook_sequence_guard.h"
 #include "layers/tile_types.h"
 #include "layers/undo_manager.h"
 
@@ -64,6 +65,14 @@ void testFlipbookIsolation() {
     expectNear(result.r, .125f, 1e-6f, "current frame covers ghost using premultiplied alpha");
     expectNear(result.g, .5f, 1e-6f, "current color is not faded");
     expectNear(result.a, .625f, 1e-6f, "onion composition preserves premultiplied alpha");
+    const std::vector<uint32_t> frames{5, 7, 12};
+    expect(flipbookSequenceMatches(frames, {5, 7, 12}, 7, 42, 42), "matching ordered snapshot is valid");
+    expect(!flipbookSequenceMatches(frames, {7, 5, 12}, 7, 42, 42), "reordered sequence is rejected");
+    expect(!flipbookSequenceMatches(frames, {5, 7}, 7, 42, 42), "frame deletion invalidates sequence");
+    expect(!flipbookSequenceMatches(frames, frames, 7, 43, 42), "document mutation invalidates sequence");
+    expect(!flipbookSequenceMatches(frames, frames, 0, 42, 42), "closed preview invalidates sequence");
+    expect(!flipbookSequenceMatches(frames, frames, 9, 42, 42), "unknown active frame invalidates sequence");
+    expect(!flipbookSequenceMatches({}, {}, 7, 42, 42), "empty sequence is invalid");
 }
 
 void testTileAabbAndFrustum() {

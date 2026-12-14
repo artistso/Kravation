@@ -183,7 +183,18 @@ existing sRGB transfer function, without embedded color-profile metadata or
 gamut conversion. It rejects missing/corrupt tiles,
 wrong projects/frames and failed pending saves. The PNG is prepared in private
 cache first; copying to a document provider can still fail or leave a partial
-destination, and no frame-sequence export is implemented. The optional Onion control
+destination. **Frames ZIP** exports every layer/frame in bottom-to-top timeline
+order, including empty or hidden frames, as `frame_0001.png`, `frame_0002.png`,
+and so on. Each frame uses the same transparent PNG semantics; there is no
+embedded timing, audio or video. Up to 24 frames and the 96-tile canvas limit
+apply, and the final ZIP is capped at 512 MiB. The app renders one frame at a
+time, blocks edits, checks the document generation and layer IDs between frames,
+and cancels when backgrounded. A cancelled or failed copy to the chosen document
+provider may leave an empty or partial destination. App-private cache files may
+remain if the process is forcibly killed; OS cache cleanup can remove them.
+This is not a cross-process snapshot or protection against external project-file
+modification. Large exports can be slow and consume substantial cache space.
+The optional Onion control
 shows the immediately preceding frame behind the current one at 25% of its
 layer opacity; it remains visible during playback until turned off. It is a
 transient compositor preview, not saved artwork, and respects neither layer masks
@@ -197,7 +208,8 @@ layer masks; layer opacity remains in effect. The picker, effects and layer
 panels are unavailable while open. Painting undo remains shared across layers.
 
 The mode has host tests for ordering, composition isolation, transparent frame
-PNG pixels and layer archive round-trips, plus an Android build. A user reported
+PNG pixels, sequence ZIP structure/cancellation and layer archive round-trips,
+plus an Android build. A user reported
 that onion skin displayed correctly on a Samsung SM-X828U; PNG export, Vulkan
 lifecycle, stylus input and playback have not been device-verified by the agent. The intended scalable
 cel-backed architecture remains the goal, not a promise that this prototype's

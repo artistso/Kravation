@@ -79,6 +79,10 @@ public:
     bool exportArtdoc(const std::string& zipPath);
     bool exportPng(const std::string& pngPath);
     bool exportFlipbookFramePng(uint32_t layerId, const std::string& expectedDirectory, const std::string& pngPath);
+    bool prepareFlipbookSequence(const std::string& expectedDirectory, const std::vector<uint32_t>& frameIds, uint32_t& generation);
+    bool checkFlipbookSequence(const std::string& expectedDirectory, const std::vector<uint32_t>& frameIds, uint32_t generation) const;
+    bool exportFlipbookSequenceFramePng(uint32_t layerId, const std::string& expectedDirectory,
+        const std::vector<uint32_t>& frameIds, uint32_t generation, const std::string& pngPath);
     std::string manifestJson() const;
     std::vector<uint8_t> renderPreviewRgba(int edge) const;
     bool sampleLinear(float x, float y, float& r, float& g, float& b, float& a) const;

@@ -63,7 +63,7 @@ internal fun flipbookFrameAt(start: Int, count: Int, elapsedMs: Long, fps: Int):
 internal fun LayerFlipbook(
     layers: List<LayerSnapshot>, playing: Boolean, fps: Int, onionSkin: Boolean, notice: String?, modifier: Modifier = Modifier,
     onSelect: (Int) -> Unit, onAdd: () -> Unit, onPlay: () -> Unit, onRate: () -> Unit,
-    onOnion: () -> Unit, onExportFrame: () -> Unit, onClose: () -> Unit,
+    onOnion: () -> Unit, onExportFrame: () -> Unit, onExportSequence: () -> Unit, onClose: () -> Unit,
 ) {
     Box(modifier.clip(HivePanelShape).background(HivePanelBrush).border(1.dp, HiveLine, HivePanelShape)) {
         Box(Modifier.matchParentSize().pointerInteropFilter { true })
@@ -81,6 +81,7 @@ internal fun LayerFlipbook(
                 FlipbookAction("Onion", onOnion, isSelected = onionSkin)
                 FlipbookAction("+ Frame", onAdd)
                 FlipbookAction("Frame PNG", onExportFrame)
+                FlipbookAction("Frames ZIP", onExportSequence)
             }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
