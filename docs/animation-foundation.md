@@ -201,8 +201,8 @@ switching is exposed. Existing painting and the layer flipbook are unchanged.
 ## Experimental owned Vulkan cel batch
 
 `animation/cel_vulkan_batch.h` implements an isolated native upload batch. It
-allocates fresh RGBA16F images in one device-memory slab, a bounded coherent
-host staging buffer (maximum 64 MiB), its own command pool and a fence. The
+allocates fresh RGBA16F images and sampled/storage-compatible image views in one
+device-memory slab, a bounded coherent host staging buffer (maximum 64 MiB), its own command pool and a fence. The
 caller supplies an image-memory budget. It validates coordinates and duplicate
 tiles, records the existing Vulkan transfer commands, submits to a caller-owned
 queue and only hands off the image set after its fence signals. A blank cel has
@@ -215,7 +215,7 @@ access must be externally synchronized, and the supplied queue must belong to
 the specified graphics/compute family. The device must outlive batches and
 image sets. Destroying a pending batch waits for its fence and must not run on a
 latency-sensitive thread. After handoff, the caller must wait for all later GPU
-consumers before destroying the image set. There are no image views, compositor
+consumers before destroying the image set. There is no live-canvas compositor
 integration, renderer-thread orchestration, GLES fence integration, undo or
 Android device/lifecycle tests. Device loss is reported but not recovered. If
 an unexpected fence-wait failure prevents proving safety, destruction leaks the
@@ -242,9 +242,26 @@ GPU readers finish, and make no changes on refusal. All submitters on the queue
 must share the same mutex; the existing app renderer does not yet do that. The
 bridge performs synchronous file I/O and waits, so never run it on the touch or
 render threads. The experimental store still needs single-writer coordination,
-ID allocation, undo and recovery. There are no image views, compositor, stroke
+ID allocation, undo and recovery. There is no app compositor or stroke
 readback integration, JNI, Android GPU/lifecycle tests, or independent-cel UI.
 Do not use this path for user artwork yet.
+
+## Experimental cel view compositing test
+
+The private uploaded cel set now owns a `VkImageView` per sparse tile and offers
+borrowed coordinate lookup. Views and images transfer together and are destroyed
+in the correct order only when their owner is released; callers must wait for
+all GPU consumers. The views are not painting-layer-pool handles and must not be
+freed through that pool. CI compiles the app's existing fallback compositor shader
+and uses software Vulkan plus validation to composite a premultiplied cel tile
+at 50% opacity into an offscreen RGBA16F image, checking every output pixel.
+Failure-injection tests cover image-view creation and partial cleanup.
+
+This proves a private cel view can be sampled by that shader on the software
+driver. It does **not** connect independent cels to `LayerDocument`, render to
+the live Android canvas, implement GPU readback/painting, or test tablet GPUs.
+Renderer publication, previous-image retirement, interop fences, device loss,
+lifecycle and input synchronization must be solved before enabling cel editing.
 
 ## Archive compatibility and safety
 

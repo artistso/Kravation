@@ -12,6 +12,7 @@ template<class T> T id(std::uintptr_t n) { if constexpr (std::is_pointer_v<T>) r
 static uintptr_t nextId = 100;
 static int failAt = 0, calls = 0, images = 0, buffers = 0, pools = 0, fences = 0, waits = 0;
 static bool pending = false;
+static std::unordered_map<VkImageView, VkImage> imageViews;
 static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
 static bool fail() { return ++calls == failAt; }
 extern "C" {
@@ -27,7 +28,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice, const VkImageCreateInfo*,
     if (fail()) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     *out = id<VkImage>(nextId++); ++images; return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) { assert(!pending); --images; }
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice, VkImage image, const VkAllocationCallbacks*) {
+    assert(!pending); for (const auto& view : imageViews) assert(view.second != image); --images;
+}
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* out) {
+    if (fail()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(info->format == VK_FORMAT_R16G16B16A16_SFLOAT && info->image != VK_NULL_HANDLE);
+    *out = id<VkImageView>(nextId++); imageViews.emplace(*out, info->image); return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice, VkImageView view, const VkAllocationCallbacks*) {
+    assert(!pending && imageViews.erase(view) == 1);
+}
 VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* r) {
     *r = {}; r->size = TILE_BYTE_SIZE; r->alignment = 256; r->memoryTypeBits = 1;
 }
@@ -91,12 +102,12 @@ struct MockPublisher final : CelVulkanPublisher {
     }
 };
 
-static void clean() { assert(!pending && images == 0 && buffers == 0 && pools == 0 && fences == 0 && allocations.empty()); }
+static void clean() { assert(!pending && images == 0 && buffers == 0 && pools == 0 && fences == 0 && allocations.empty() && imageViews.empty()); }
 int main() {
     auto physical = id<VkPhysicalDevice>(1); auto device = id<VkDevice>(2); auto queue = id<VkQueue>(3);
     std::vector<std::uint8_t> raw(TILE_BYTE_SIZE, 42);
     // Inject failure at every allocation, bind, map, record and submission step.
-    for (int point = 1; point <= 13; ++point) {
+    for (int point = 1; point <= 14; ++point) {
         calls = 0; failAt = point;
         {
             CelVulkanUploadBatch batch;
@@ -109,6 +120,13 @@ int main() {
         }
         clean();
     }
+    // The second view can fail after an earlier view was already created.
+    calls = 0; failAt = 7;
+    {
+        CelVulkanUploadBatch batch;
+        assert(batch.initialize(physical, device, 0, 512, 256, 2, 8 * TILE_BYTE_SIZE) != VK_SUCCESS);
+    }
+    clean();
     failAt = 0; calls = 0;
     {
         CelVulkanUploadBatch batch; CelVulkanImageSet result;
@@ -116,7 +134,8 @@ int main() {
         assert(batch.stage(0, 0, raw.data(), raw.size()) && batch.submit(queue) == VK_SUCCESS);
         assert(batch.poll() == VK_NOT_READY && batch.wait(0) == VK_TIMEOUT && !batch.take(result));
         assert(batch.wait(UINT64_MAX) == VK_SUCCESS && batch.take(result));
-        assert(result.size() == 1 && result.tiles()[0].image != VK_NULL_HANDLE);
+        assert(result.size() == 1 && result.tiles()[0].image != VK_NULL_HANDLE && result.tiles()[0].view != VK_NULL_HANDLE);
+        assert(result.find(0, 0) == &result.tiles()[0] && result.find(1, 0) == nullptr);
         result.reset();
     }
     clean();

@@ -11,7 +11,11 @@ namespace animation {
 // alive longer than this object. No automatic renderer publication is implied.
 class CelVulkanImageSet {
 public:
-    struct Tile { std::uint32_t x = 0, y = 0; VkImage image = VK_NULL_HANDLE; };
+    struct Tile {
+        std::uint32_t x = 0, y = 0;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+    };
     CelVulkanImageSet() = default;
     ~CelVulkanImageSet() { reset(); }
     CelVulkanImageSet(const CelVulkanImageSet&) = delete;
@@ -19,6 +23,9 @@ public:
     bool vacant() const { return device_ == VK_NULL_HANDLE; }
     std::size_t size() const { return count_; }
     const Tile* tiles() const { return tiles_.data(); }
+    // Borrowed only: do not free through the painting tile pool. The owner and
+    // all views must remain alive until every GPU consumer finishes.
+    const Tile* find(std::uint32_t x, std::uint32_t y) const noexcept;
     void reset() noexcept;
     // Transfers ownership only. Neither set is destroyed or synchronized.
     void swap(CelVulkanImageSet& other) noexcept;
@@ -72,5 +79,6 @@ private:
     VkCommandBuffer command_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     std::array<VulkanCelUploadTile, kMaxVulkanCelUploadTiles> tiles_{};
+    std::array<VkImageView, kMaxVulkanCelUploadTiles> views_{};
 };
 } // namespace animation

@@ -26,11 +26,19 @@ bool alignedAdd(VkDeviceSize& offset, VkDeviceSize alignment, VkDeviceSize size,
 
 void CelVulkanImageSet::reset() noexcept {
     if (device_ != VK_NULL_HANDLE) {
-        for (std::size_t i = 0; i < count_; ++i)
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (tiles_[i].view != VK_NULL_HANDLE) vkDestroyImageView(device_, tiles_[i].view, nullptr);
             if (tiles_[i].image != VK_NULL_HANDLE) vkDestroyImage(device_, tiles_[i].image, nullptr);
+        }
         if (memory_ != VK_NULL_HANDLE) vkFreeMemory(device_, memory_, nullptr);
     }
     device_ = VK_NULL_HANDLE; memory_ = VK_NULL_HANDLE; count_ = 0; tiles_ = {};
+}
+
+const CelVulkanImageSet::Tile* CelVulkanImageSet::find(std::uint32_t x, std::uint32_t y) const noexcept {
+    for (std::size_t i = 0; i < count_; ++i)
+        if (tiles_[i].x == x && tiles_[i].y == y) return &tiles_[i];
+    return nullptr;
 }
 
 void CelVulkanImageSet::swap(CelVulkanImageSet& other) noexcept {
@@ -54,14 +62,16 @@ void CelVulkanUploadBatch::cleanup() noexcept {
     if (mapped_) vkUnmapMemory(device_, stagingMemory_);
     if (staging_ != VK_NULL_HANDLE) vkDestroyBuffer(device_, staging_, nullptr);
     if (stagingMemory_ != VK_NULL_HANDLE) vkFreeMemory(device_, stagingMemory_, nullptr);
-    for (std::size_t i = 0; i < count_; ++i)
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (views_[i] != VK_NULL_HANDLE) vkDestroyImageView(device_, views_[i], nullptr);
         if (tiles_[i].image != VK_NULL_HANDLE) vkDestroyImage(device_, tiles_[i].image, nullptr);
+    }
     if (imageMemory_ != VK_NULL_HANDLE) vkFreeMemory(device_, imageMemory_, nullptr);
     if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
     if (pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, pool_, nullptr);
     mapped_ = nullptr; staging_ = VK_NULL_HANDLE; stagingMemory_ = VK_NULL_HANDLE;
     imageMemory_ = VK_NULL_HANDLE; fence_ = VK_NULL_HANDLE; pool_ = VK_NULL_HANDLE;
-    command_ = VK_NULL_HANDLE; tiles_ = {};
+    command_ = VK_NULL_HANDLE; tiles_ = {}; views_ = {};
 }
 
 VkResult CelVulkanUploadBatch::initialize(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
@@ -107,6 +117,12 @@ VkResult CelVulkanUploadBatch::initialize(VkPhysicalDevice physical, VkDevice de
     if (result != VK_SUCCESS) return result;
     for (std::size_t i = 0; i < count; ++i) {
         result = vkBindImageMemory(device, tiles_[i].image, imageMemory_, offsets[i]);
+        if (result != VK_SUCCESS) return result;
+        VkImageViewCreateInfo view{}; view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view.image = tiles_[i].image; view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        result = vkCreateImageView(device, &view, nullptr, &views_[i]);
         if (result != VK_SUCCESS) return result;
         tiles_[i].bufferOffset = static_cast<VkDeviceSize>(i) * TILE_BYTE_SIZE;
     }
@@ -191,8 +207,8 @@ bool CelVulkanUploadBatch::take(CelVulkanImageSet& out) noexcept {
     if (state_ != State::Complete || !out.vacant()) return false;
     out.device_ = device_; out.memory_ = imageMemory_; out.count_ = count_;
     for (std::size_t i = 0; i < count_; ++i) {
-        out.tiles_[i] = {tiles_[i].x, tiles_[i].y, tiles_[i].image};
-        tiles_[i].image = VK_NULL_HANDLE;
+        out.tiles_[i] = {tiles_[i].x, tiles_[i].y, tiles_[i].image, views_[i]};
+        tiles_[i].image = VK_NULL_HANDLE; views_[i] = VK_NULL_HANDLE;
     }
     imageMemory_ = VK_NULL_HANDLE; state_ = State::Taken;
     return true;

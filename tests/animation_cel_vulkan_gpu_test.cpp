@@ -157,7 +157,137 @@ static void testStorageToGpu(VkPhysicalDevice physical, VkDevice device, std::ui
     std::filesystem::remove_all(root);
 }
 
-int main() {
+// Exercise the production fallback compositor shader against an uploaded cel
+// view. The output is checked in linear premultiplied RGBA16F, offscreen.
+static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
+    VkQueue queue, VkCommandPool pool, const char* shaderPath) {
+    std::vector<std::uint8_t> pixels(TILE_BYTE_SIZE, 0);
+    for (std::size_t i = 0; i < pixels.size(); i += 8) { pixels[i + 1] = 0x38; pixels[i + 7] = 0x38; } // (0.5,0,0,0.5)
+    CelVulkanUploadBatch batch; CelVulkanImageSet cel;
+    assert(batch.initialize(physical, device, family, 256, 256, 1, 64u * 1024u * 1024u) == VK_SUCCESS);
+    assert(batch.stage(0, 0, pixels.data(), pixels.size()) && batch.submit(queue) == VK_SUCCESS);
+    assert(batch.wait(UINT64_MAX) == VK_SUCCESS && batch.take(cel));
+    assert(cel.find(0, 0) && cel.find(0, 0)->view != VK_NULL_HANDLE && !cel.find(1, 0));
+    Image accum = makeImage(physical, device), clip = makeImage(physical, device);
+    auto createView = [&](VkImage image) {
+        VkImageViewCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ci.image = image; ci.viewType = VK_IMAGE_VIEW_TYPE_2D; ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view{}; assert(vkCreateImageView(device, &ci, nullptr, &view) == VK_SUCCESS); return view;
+    };
+    VkImageView accumView = createView(accum.image), clipView = createView(clip.image);
+    VkSamplerCreateInfo si{}; si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.magFilter = VK_FILTER_NEAREST; si.minFilter = VK_FILTER_NEAREST; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sampler{}; assert(vkCreateSampler(device, &si, nullptr, &sampler) == VK_SUCCESS);
+    VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo li{}; li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    li.bindingCount = 4; li.pBindings = bindings;
+    VkDescriptorSetLayout layout{}; assert(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout) == VK_SUCCESS);
+    struct Push { std::uint32_t blend; float opacity; std::uint32_t clipping, mask; };
+    static_assert(sizeof(Push) == 16);
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+    VkPipelineLayoutCreateInfo pli{}; pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1; pli.pSetLayouts = &layout; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &range;
+    VkPipelineLayout pipelineLayout{}; assert(vkCreatePipelineLayout(device, &pli, nullptr, &pipelineLayout) == VK_SUCCESS);
+    std::ifstream file(shaderPath, std::ios::binary | std::ios::ate); assert(file);
+    const auto size = file.tellg(); assert(size > 0 && size % 4 == 0);
+    std::vector<std::uint32_t> words(static_cast<std::size_t>(size) / 4);
+    file.seekg(0); assert(file.read(reinterpret_cast<char*>(words.data()), size));
+    VkShaderModuleCreateInfo mi{}; mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    mi.codeSize = words.size() * 4; mi.pCode = words.data();
+    VkShaderModule module{}; assert(vkCreateShaderModule(device, &mi, nullptr, &module) == VK_SUCCESS);
+    VkComputePipelineCreateInfo pi{}; pi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; pi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pi.stage.module = module; pi.stage.pName = "main"; pi.layout = pipelineLayout;
+    VkPipeline pipeline{}; assert(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline) == VK_SUCCESS);
+    vkDestroyShaderModule(device, module, nullptr);
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}};
+    VkDescriptorPoolCreateInfo dpi{}; dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1; dpi.poolSizeCount = 2; dpi.pPoolSizes = sizes;
+    VkDescriptorPool descriptors{}; assert(vkCreateDescriptorPool(device, &dpi, nullptr, &descriptors) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo dai{}; dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dai.descriptorPool = descriptors; dai.descriptorSetCount = 1; dai.pSetLayouts = &layout;
+    VkDescriptorSet set{}; assert(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
+    VkDescriptorImageInfo infos[] = {
+        {sampler, cel.find(0, 0)->view, VK_IMAGE_LAYOUT_GENERAL},
+        {sampler, cel.find(0, 0)->view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, accumView, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, clipView, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet writes[4]{};
+    for (unsigned i = 0; i < 4; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = set;
+        writes[i].dstBinding = i; writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+    Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, TILE_BYTE_SIZE);
+    VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    VkImageMemoryBarrier clearBarriers[2]{};
+    VkImage images[] = {accum.image, clip.image};
+    for (int i = 0; i < 2; ++i) {
+        auto& b = clearBarriers[i]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = images[i]; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, clearBarriers);
+    VkClearColorValue zero{}; VkImageSubresourceRange imageRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    for (auto image : images) vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &imageRange);
+    for (auto& b : clearBarriers) {
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, clearBarriers);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+    Push push{0, 0.5f, 0, 0}; vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(cmd, 16, 16, 1);
+    VkImageMemoryBarrier read{}; read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    read.oldLayout = read.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    read.srcQueueFamilyIndex = read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    read.image = accum.image; read.subresourceRange = imageRange;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &read);
+    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {256, 256, 1};
+    vkCmdCopyImageToBuffer(cmd, accum.image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &copy);
+    VkBufferMemoryBarrier host{}; host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; host.buffer = output.buffer; host.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
+    assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
+    VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
+    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS && vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    auto* result = static_cast<const std::uint8_t*>(output.mapped);
+    for (std::size_t i = 0; i < TILE_BYTE_SIZE; i += 8) {
+        assert(result[i] == 0 && result[i + 1] == 0x34 && result[i + 2] == 0 && result[i + 3] == 0 &&
+            result[i + 4] == 0 && result[i + 5] == 0 && result[i + 6] == 0 && result[i + 7] == 0x34);
+    }
+    vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
+    vkUnmapMemory(device, output.memory); vkDestroyBuffer(device, output.buffer, nullptr); vkFreeMemory(device, output.memory, nullptr);
+    vkDestroyDescriptorPool(device, descriptors, nullptr); vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, pipelineLayout, nullptr); vkDestroyDescriptorSetLayout(device, layout, nullptr);
+    vkDestroySampler(device, sampler, nullptr); vkDestroyImageView(device, accumView, nullptr); vkDestroyImageView(device, clipView, nullptr);
+    vkDestroyImage(device, accum.image, nullptr); vkFreeMemory(device, accum.memory, nullptr);
+    vkDestroyImage(device, clip.image, nullptr); vkFreeMemory(device, clip.memory, nullptr);
+    cel.reset(); // all consumers have completed
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
     const char* layer = "VK_LAYER_KHRONOS_validation";
     const char* extension = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     VkApplicationInfo application{}; application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -284,6 +414,7 @@ int main() {
         assert(pending.stage(0, 0, src, TILE_BYTE_SIZE) && pending.submit(queue) == VK_SUCCESS);
     }
     testStorageToGpu(physical, device, family, queue, pool, src);
+    testComposite(physical, device, family, queue, pool, argv[1]);
     vkDestroyFence(device, fence, nullptr); vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyImage(device, a.image, nullptr); vkFreeMemory(device, a.memory, nullptr);
     vkDestroyImage(device, b.image, nullptr); vkFreeMemory(device, b.memory, nullptr);
