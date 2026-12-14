@@ -36,6 +36,34 @@ void testFlipbookIsolation() {
     expect(!flipbookLayerVisible(0, 2, false), "normal composition respects hidden layers");
     expect(flipbookLayerVisible(7, 7, false), "preview shows selected hidden frame");
     expect(!flipbookLayerVisible(7, 8, true), "preview isolates other visible layers");
+    expect(flipbookOnionPreviousIndex(0, true) == -1 && flipbookOnionPreviousIndex(-1, true) == -1,
+        "first or missing frame has no previous onion");
+    expect(flipbookOnionPreviousIndex(2, true) == 1 && flipbookOnionPreviousIndex(2, false) == -1,
+        "onion uses the immediately preceding bottom-to-top frame only when enabled");
+    expect(flipbookLayerVisible(7, 6, false, 6), "previous hidden frame is shown transiently");
+    expect(!flipbookLayerVisible(7, 8, true, 6), "unrelated visible frame stays isolated");
+    expect(!flipbookLayerVisible(0, 6, false, 6), "onion never changes normal layer visibility");
+    expectNear(flipbookLayerOpacity(7, 6, .8f, 6), .2f, 1e-6f, "ghost is one quarter of layer opacity");
+    expectNear(flipbookLayerOpacity(7, 7, .8f, 6), .8f, 1e-6f, "selected artwork retains its opacity");
+    expectNear(flipbookLayerOpacity(0, 6, .8f, 6), .8f, 1e-6f, "normal composition never applies ghost opacity");
+
+    std::vector<StackLayerInfo> stack(3);
+    const uint32_t ids[] = {6, 7, 8};
+    for (size_t i = 0; i < stack.size(); ++i) {
+        stack[i].visible = flipbookLayerVisible(7, ids[i], false, 6);
+        stack[i].opacity = flipbookLayerOpacity(7, ids[i], 1.f, 6);
+        stack[i].hasTile = true;
+    }
+    const auto selected = selectLayersForTile(stack);
+    expect(selected.size() == 2 && selected[0] == 0 && selected[1] == 1,
+        "onion stacks below current frame and excludes others");
+    const auto result = compositePixel({0.f, 0.f, 0.f, 0.f}, {
+        {{1.f, 0.f, 0.f, 1.f}, BlendMode::Normal, stack[0].opacity},
+        {{0.f, .5f, 0.f, .5f}, BlendMode::Normal, stack[1].opacity},
+    });
+    expectNear(result.r, .125f, 1e-6f, "current frame covers ghost using premultiplied alpha");
+    expectNear(result.g, .5f, 1e-6f, "current color is not faded");
+    expectNear(result.a, .625f, 1e-6f, "onion composition preserves premultiplied alpha");
 }
 
 void testTileAabbAndFrustum() {

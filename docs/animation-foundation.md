@@ -175,8 +175,13 @@ Play previews at selectable 6, 12, or 24 fps using monotonic elapsed time;
 late requests skip obsolete frames rather than building a backlog. Playback is
 not audio-synchronized, display-vsync scheduled, or an animation export. This
 is a limited prototype, **not** the separate cel store or a professional
-animation timeline: it has no holds, independent tracks, onion skin, audio,
-camera, animation/video export or per-frame PNG export. Existing layer caps
+animation timeline: it has no holds, independent tracks, audio, camera,
+animation/video export or per-frame PNG export. The optional Onion control
+shows the immediately preceding frame behind the current one at 25% of its
+layer opacity; it remains visible during playback until turned off. It is a
+transient compositor preview, not saved artwork, and respects neither layer masks
+nor blending modes, just like the current frame preview. The first frame has no
+previous ghost. This is not the planned cel-backed onion-skin system. Existing layer caps
 apply (at most 24, often fewer based on the painting's budget). It is limited
 to canvases of at most 96 256×256 tiles because the current compositor updates
 only 96 tiles in a redraw; larger canvases are refused rather than showing a

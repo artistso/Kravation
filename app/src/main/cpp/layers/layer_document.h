@@ -101,7 +101,8 @@ public:
     bool deleteLayer(uint32_t id);
     bool selectLayer(uint32_t id);
     // A transient layer-backed flipbook preview, not animation cel storage.
-    bool setFlipbookLayer(uint32_t id);
+    bool setFlipbookLayer(uint32_t id, bool onionSkin);
+    bool flipbookOnionEnabled() const { return flipbookOnion_; }
     uint32_t flipbookLayer() const { return flipbookLayer_; }
     bool moveLayer(uint32_t id, int hudDelta);
     bool setVisible(uint32_t id, bool visible);
@@ -259,6 +260,7 @@ private:
     size_t selected_ = 0;
     uint32_t flipbookLayer_ = 0;
     uint32_t flipbookPreviousLayer_ = 0;
+    bool flipbookOnion_ = false;
     uint32_t nextLayerId_ = 1;
     uint32_t generation_ = 1;
     uint32_t canvasW_ = 0;

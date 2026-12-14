@@ -173,6 +173,7 @@ fun ArtStudioScreen(
     var retiring by remember { mutableStateOf(false) }
     var flipbookOpen by remember { mutableStateOf(false) }
     var flipbookPlaying by remember { mutableStateOf(false) }
+    var flipbookOnion by remember { mutableStateOf(false) }
     var flipbookFps by remember { mutableIntStateOf(6) }
     val currentLayers by rememberUpdatedState(layers)
     var viewportTick by remember { mutableIntStateOf(0) }
@@ -270,7 +271,7 @@ fun ArtStudioScreen(
         stopFlipbookPlayback()
         val view = canvasView ?: return
         view.changeFlipbookLayer(0) { ok ->
-            if (ok) { flipbookOpen = false; notice = null }
+            if (ok) { flipbookOpen = false; flipbookOnion = false; notice = null }
             else notice = "Canvas busy"
         }
     }
@@ -286,7 +287,7 @@ fun ArtStudioScreen(
                     android.os.SystemClock.uptimeMillis() - anchor, flipbookFps) ?: continue
                 val target = frames[index].id
                 if (currentLayers.firstOrNull { it.selected }?.id != target) {
-                    canvasView?.changeFlipbookLayer(target, playback = true) { }
+                    canvasView?.changeFlipbookLayer(target, onionSkin = flipbookOnion, playback = true) { }
                 }
             }
         }
@@ -841,14 +842,14 @@ fun ArtStudioScreen(
         }
         if (flipbookOpen) {
             LayerFlipbook(
-                layers = layers, playing = flipbookPlaying, fps = flipbookFps, notice = notice,
+                layers = layers, playing = flipbookPlaying, fps = flipbookFps, onionSkin = flipbookOnion, notice = notice,
                 modifier = Modifier.align(Alignment.BottomCenter)
                     .padding(start = with(density) { left.toDp() }, end = with(density) { (screenW - right).toDp() },
                         bottom = with(density) { (screenH - bottom).toDp() })
                     .widthIn(max = 620.dp).fillMaxWidth(),
                 onSelect = { id ->
                     stopFlipbookPlayback()
-                    canvasView?.changeFlipbookLayer(id) { ok -> if (!ok) notice = "Canvas busy" else notice = null }
+                    canvasView?.changeFlipbookLayer(id, onionSkin = flipbookOnion) { ok -> if (!ok) notice = "Canvas busy" else notice = null }
                 },
                 onAdd = {
                     stopFlipbookPlayback()
@@ -862,6 +863,18 @@ fun ArtStudioScreen(
                 onRate = {
                     stopFlipbookPlayback()
                     flipbookFps = when (flipbookFps) { 6 -> 12; 12 -> 24; else -> 6 }
+                },
+                onOnion = {
+                    stopFlipbookPlayback()
+                    val current = layers.firstOrNull { it.selected }?.id
+                    if (current == null) notice = "Canvas not ready"
+                    else {
+                        val enabled = !flipbookOnion
+                        canvasView?.changeFlipbookLayer(current, onionSkin = enabled) { ok ->
+                            if (ok) { flipbookOnion = enabled; notice = null }
+                            else notice = "Canvas busy"
+                        }
+                    }
                 },
                 onClose = { closeFlipbook() },
             )

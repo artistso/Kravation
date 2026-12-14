@@ -332,7 +332,7 @@ class LowLatencyCanvasView(
     }
 
     // Commands run on the renderer thread, serialized with stroke commits.
-    fun changeFlipbookLayer(id: Int, playback: Boolean = false, onComplete: (Boolean) -> Unit) {
+    fun changeFlipbookLayer(id: Int, onionSkin: Boolean = false, playback: Boolean = false, onComplete: (Boolean) -> Unit) {
         val renderer = frontBufferedRenderer
         if (renderer == null || retiringDocument || changingFlipbook || isDrawingStroke || isLiquifyDragging || fingerCandidate) {
             onComplete(false); return
@@ -342,8 +342,8 @@ class LowLatencyCanvasView(
         changingFlipbook = true
         renderer.execute {
             val ok = if (token != null) flipbookPlaybackGate.runIfCurrent(token) {
-                nativeBridge.setFlipbookLayer(id)
-            } else nativeBridge.setFlipbookLayer(id)
+                nativeBridge.setFlipbookLayer(id, onionSkin)
+            } else nativeBridge.setFlipbookLayer(id, onionSkin)
             if (ok) publishLayersFromGlThread()
             mainHandler.post { changingFlipbook = false; onComplete(ok) }
         }

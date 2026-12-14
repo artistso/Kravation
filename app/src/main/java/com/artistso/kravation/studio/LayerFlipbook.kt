@@ -61,8 +61,9 @@ internal fun flipbookFrameAt(start: Int, count: Int, elapsedMs: Long, fps: Int):
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun LayerFlipbook(
-    layers: List<LayerSnapshot>, playing: Boolean, fps: Int, notice: String?, modifier: Modifier = Modifier,
-    onSelect: (Int) -> Unit, onAdd: () -> Unit, onPlay: () -> Unit, onRate: () -> Unit, onClose: () -> Unit,
+    layers: List<LayerSnapshot>, playing: Boolean, fps: Int, onionSkin: Boolean, notice: String?, modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit, onAdd: () -> Unit, onPlay: () -> Unit, onRate: () -> Unit,
+    onOnion: () -> Unit, onClose: () -> Unit,
 ) {
     Box(modifier.clip(HivePanelShape).background(HivePanelBrush).border(1.dp, HiveLine, HivePanelShape)) {
         Box(Modifier.matchParentSize().pointerInteropFilter { true })
@@ -71,12 +72,14 @@ internal fun LayerFlipbook(
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("LAYER FLIPBOOK", color = HiveGold, fontSize = 10.sp,
                     fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    FlipbookAction(if (playing) "Pause" else "Play", onPlay)
-                    FlipbookAction("$fps fps", onRate)
-                    FlipbookAction("+ Frame", onAdd)
-                    FlipbookAction("Close", onClose)
-                }
+                FlipbookAction("Close", onClose)
+            }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                FlipbookAction(if (playing) "Pause" else "Play", onPlay)
+                FlipbookAction("$fps fps", onRate)
+                FlipbookAction("Onion", onOnion, isSelected = onionSkin)
+                FlipbookAction("+ Frame", onAdd)
             }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -100,8 +103,11 @@ internal fun LayerFlipbook(
 }
 
 @Composable
-private fun FlipbookAction(label: String, onClick: () -> Unit) {
-    Box(Modifier.heightIn(min = 44.dp).clip(HiveCellShape).clickable(onClick = onClick)
+private fun FlipbookAction(label: String, onClick: () -> Unit, isSelected: Boolean? = null) {
+    Box(Modifier.heightIn(min = 44.dp).clip(HiveCellShape)
+        .background(if (isSelected == true) HiveSelected else HiveRaised)
+        .clickable(onClick = onClick)
+        .semantics { if (isSelected != null) selected = isSelected }
         .padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
         Text(label, color = HiveText, fontSize = 12.sp)
     }

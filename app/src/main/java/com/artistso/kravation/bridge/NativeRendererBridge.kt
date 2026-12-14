@@ -266,9 +266,9 @@ class NativeRendererBridge(assetManager: AssetManager) {
         return if (h != 0L) nativeAddLayer(h) else 0
     }
 
-    fun setFlipbookLayer(id: Int): Boolean {
+    fun setFlipbookLayer(id: Int, onionSkin: Boolean): Boolean {
         val h = nativeHandle
-        return h != 0L && nativeSetFlipbookLayer(h, id)
+        return h != 0L && nativeSetFlipbookLayer(h, id, onionSkin)
     }
 
     fun addFlipbookLayer(): Int {
@@ -591,7 +591,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
     private external fun nativeLayerGeneration(handle: Long): Int
     private external fun nativeCopyLayers(handle: Long, out: IntArray): Int
     private external fun nativeAddLayer(handle: Long): Int
-    private external fun nativeSetFlipbookLayer(handle: Long, layerId: Int): Boolean
+    private external fun nativeSetFlipbookLayer(handle: Long, layerId: Int, onionSkin: Boolean): Boolean
     private external fun nativeAddFlipbookLayer(handle: Long): Int
     private external fun nativeDeleteLayer(handle: Long, layerId: Int): Boolean
     private external fun nativeSelectLayer(handle: Long, layerId: Int): Boolean

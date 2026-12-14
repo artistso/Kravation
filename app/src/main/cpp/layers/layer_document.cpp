@@ -1041,6 +1041,11 @@ bool LayerDocument::recordComposite(
         }
     };
 
+    // The previous frame is composed beneath the selected frame. This is a
+    // transient preview and never changes persisted layer properties.
+    const int onionIndex = flipbookOnionPreviousIndex(layerStorageIndex(flipbookLayer_),
+                                                       flipbookLayer_ != 0 && flipbookOnion_);
+    const uint32_t onionId = onionIndex >= 0 ? layers_[static_cast<size_t>(onionIndex)].layerId : 0;
     auto* blobs = static_cast<GpuCompositeBlob*>(blobMapped_);
     uint32_t blobIndex = 0;
     for (TileCoord coord : todo) {
@@ -1048,9 +1053,9 @@ bool LayerDocument::recordComposite(
         infos.reserve(layers_.size());
         for (const SparseRasterLayer& layer : layers_) {
             StackLayerInfo info;
-            info.visible = flipbookLayerVisible(flipbookLayer_, layer.layerId, layer.visible);
+            info.visible = flipbookLayerVisible(flipbookLayer_, layer.layerId, layer.visible, onionId);
             info.clippingMask = flipbookLayer_ == 0 && layer.clippingMask;
-            info.opacity = layer.opacity;
+            info.opacity = flipbookLayerOpacity(flipbookLayer_, layer.layerId, layer.opacity, onionId);
             info.hasTile = resolveLayerTile(layer, coord) != nullptr;
             info.hasMask = flipbookLayer_ == 0 && layer.maskLayerId != kNoLayerId;
             if (info.hasMask) {
@@ -1090,7 +1095,7 @@ bool LayerDocument::recordComposite(
                     }
                 }
                 desc.blendMode = static_cast<uint32_t>(flipbookLayer_ == 0 ? layer.blendMode : BlendMode::Normal);
-                desc.opacity = layer.opacity;
+                desc.opacity = flipbookLayerOpacity(flipbookLayer_, layer.layerId, layer.opacity, onionId);
                 desc.isClippingMask = flipbookLayer_ == 0 && layer.clippingMask ? 1u : 0u;
                 blob.layers[blob.layerCount++] = desc;
             }
@@ -1222,7 +1227,7 @@ bool LayerDocument::recordComposite(
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fallbackPipeLayout_, 0, 1, &set, 0, nullptr);
                 FallbackPush push{
                     static_cast<uint32_t>(flipbookLayer_ == 0 ? layer.blendMode : BlendMode::Normal),
-                    layer.opacity,
+                    flipbookLayerOpacity(flipbookLayer_, layer.layerId, layer.opacity, onionId),
                     flipbookLayer_ == 0 && layer.clippingMask ? 1u : 0u,
                     hasMask,
                 };
@@ -1661,7 +1666,7 @@ bool LayerDocument::selectLayer(uint32_t id) {
     return true;
 }
 
-bool LayerDocument::setFlipbookLayer(uint32_t id) {
+bool LayerDocument::setFlipbookLayer(uint32_t id, bool onionSkin) {
     if (id != 0 && layerStorageIndex(id) < 0) return false;
     if (flipbookLayer_ == 0 && id != 0 && selected_ < layers_.size())
         flipbookPreviousLayer_ = layers_[selected_].layerId;
@@ -1670,7 +1675,12 @@ bool LayerDocument::setFlipbookLayer(uint32_t id) {
         if (previous >= 0) selected_ = static_cast<size_t>(previous);
         flipbookPreviousLayer_ = 0;
     } else if (id != 0) selected_ = static_cast<size_t>(layerStorageIndex(id));
-    if (flipbookLayer_ != id) { flipbookLayer_ = id; invalidateFlattened(); }
+    const bool nextOnion = id != 0 && onionSkin;
+    if (flipbookLayer_ != id || flipbookOnion_ != nextOnion) {
+        flipbookLayer_ = id;
+        flipbookOnion_ = nextOnion;
+        invalidateFlattened();
+    }
     ++generation_;
     return true;
 }
@@ -1883,6 +1893,7 @@ bool LayerDocument::bindProject(const std::string& directory) {
     }
     flipbookLayer_ = 0;
     flipbookPreviousLayer_ = 0;
+    flipbookOnion_ = false;
     boundW_ = manifest.width;
     boundH_ = manifest.height;
     applyBackground(manifest.backgroundColor);
@@ -1961,6 +1972,7 @@ bool LayerDocument::retireDocument(const uint8_t* thumbnail, size_t thumbnailByt
     selected_ = 0;
     flipbookLayer_ = 0;
     flipbookPreviousLayer_ = 0;
+    flipbookOnion_ = false;
     boundW_ = 0;
     boundH_ = 0;
     canvasW_ = 0;
