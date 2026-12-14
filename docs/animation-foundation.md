@@ -337,6 +337,28 @@ the GPU save gate, and mock tests cover initialization failures and fence
 results. It is not connected to the Android renderer and is not a production
 artwork-save path.
 
+## Published-cel stroke recording (experimental)
+
+`CelPublishedStroke` records the production stroke shader against existing
+published cel tiles. It verifies the selected track, frame, cel, size, device,
+coordinates and descriptor handles; registers all affected tiles with the GPU
+save gate before recording; and binds descriptors to the published image views.
+The caller reports a successful ordered submission and publication serial while
+the recording scope holds its publication lock. A failed, invalid or unreported
+submission freezes the workspace and leaves publication unsafe. The caller must
+back serial completion with real fences, and discard any failed command buffer.
+
+Software Vulkan now exercises this guarded path through an offscreen synthetic
+stroke, readback, save and reopen. Host mocks cover rejection without commands,
+descriptor selection, failed submission, invalid serial and an abandoned scope.
+This is still not in the Android renderer: the caller must serialize every
+workspace access, own all descriptors, manage image barriers, queue and GLES
+fences, device/resource lifetimes, and register every write. It cannot allocate
+new tiles, handle undo or safely recover device loss, and the scope holds the
+publication lock through recording and submission. Real stylus, Android driver,
+lifecycle and failure-injection testing remain outstanding; do not use it for
+user artwork yet.
+
 ## Published-cel readback bridge (experimental)
 
 `stagePublishedCelDirtyTiles` resolves dirty tile images from a pinned

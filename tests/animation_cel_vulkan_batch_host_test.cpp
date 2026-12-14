@@ -3,10 +3,13 @@
 #include "animation/cel_vulkan_sink.h"
 #include "animation/cel_vulkan_publication.h"
 #include "animation/cel_vulkan_stage.h"
+#include "animation/cel_vulkan_stroke.h"
 #include "layers/tile_types.h"
 #include <cassert>
 #include <cstdint>
 #include <iostream>
+#include <limits>
+#include <string>
 #include <filesystem>
 #include <chrono>
 #include <condition_variable>
@@ -25,9 +28,26 @@ static std::mutex waitGateMutex;
 static std::condition_variable waitGateCv;
 static bool blockNextWait = false, waitEntered = false, releaseWait = false;
 static std::unordered_map<VkImageView, VkImage> imageViews;
+static std::string strokeCommands;
+static VkImageView recordedTarget = VK_NULL_HANDLE;
 static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
 static bool fail() { return ++calls == failAt; }
 extern "C" {
+VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice, uint32_t count, const VkWriteDescriptorSet* writes,
+    uint32_t copies, const VkCopyDescriptorSet*) {
+    assert(count == 2 && copies == 0 && writes[0].dstBinding == 0 && writes[1].dstBinding == 1);
+    assert(writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && writes[1].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    recordedTarget = writes[0].pImageInfo->imageView;
+    assert(imageViews.count(recordedTarget)); strokeCommands += 'u';
+}
+VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) { strokeCommands += 'p'; }
+VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
+    uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) { strokeCommands += 'd'; }
+VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags,
+    uint32_t, uint32_t size, const void*) { assert(size == sizeof(StrokeCommitPush)); strokeCommands += 'c'; }
+VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t x, uint32_t y, uint32_t z) {
+    assert(x == 32 && y == 32 && z == 1); strokeCommands += 's';
+}
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* p) {
     *p = {}; p->optimalTilingFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -418,5 +438,56 @@ int main() {
         workspace.reset(); std::filesystem::remove_all(root);
     }
     clean();
+    // Real publication and workspace gate around mocked Vulkan command recording.
+    for (int failureMode = 0; failureMode < 4; ++failureMode) {
+        char temp[] = "/tmp/kravation-vk-stroke-XXXXXX"; assert(mkdtemp(temp));
+        std::filesystem::path root(temp);
+        ProjectIndex project; project.width = 256; project.height = 256; project.settings = {2, 24, 1};
+        project.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, project) == CommitResult::Committed);
+        auto editor = CelEditSession::open(root);
+        assert(editor && editor->createCel(10) && editor->setExposure(1, 0, 1, 10));
+        assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+        auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+        CelVulkanPublication publication; std::mutex mutex;
+        CelUploadInfo info{1, 0, 10, 256, 256, 1};
+        {
+            CelVulkanTileSink sink(physical, device, 0, queue, mutex, 8 * TILE_BYTE_SIZE, publication);
+            assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish());
+        }
+        VkImageView actualView;
+        { auto use = publication.lockForRecording(); actualView = use.images()->find(0, 0)->view; use.discard(); }
+        const auto cmd = id<VkCommandBuffer>(200); const auto pipeline = id<VkPipeline>(201);
+        const auto layout = id<VkPipelineLayout>(202); const auto view = id<VkImageView>(203);
+        const auto sampler = id<VkSampler>(204); CelStrokeTile tile{{0, 0}, id<VkDescriptorSet>(205)};
+        auto record = [&](const CelStrokeStyle& style, const CelStrokeTile* data, std::size_t count) {
+            return CelPublishedStroke::record(*workspace, publication, device, cmd, pipeline, layout,
+                view, sampler, VK_IMAGE_LAYOUT_GENERAL, style, data, count);
+        };
+        strokeCommands.clear();
+        CelStrokeTile missing{{1, 0}, tile.descriptor};
+        assert(!record({}, &missing, 1) && strokeCommands.empty() && !workspace->gpuDirty());
+        CelStrokeTile duplicate[]{tile, tile};
+        assert(!record({}, duplicate, 2) && strokeCommands.empty() && !workspace->gpuDirty());
+        CelStrokeStyle invalid; invalid.opacity = std::numeric_limits<float>::quiet_NaN();
+        assert(!record(invalid, &tile, 1) && strokeCommands.empty() && !workspace->gpuDirty());
+        auto recording = record({}, &tile, 1);
+        assert(recording && strokeCommands == "updcs" && recordedTarget == actualView);
+        assert(workspace->save() == GpuSaveResult::WritePending);
+        if (failureMode == 0) assert(recording->completeSubmission(true, 1));
+        if (failureMode == 1) assert(!recording->completeSubmission(false, 0));
+        if (failureMode == 3) assert(!recording->completeSubmission(true, 0)); // invalid serial
+        // failureMode 2 deliberately abandons a registered recording.
+        recording.reset();
+        if (failureMode == 0) {
+            assert(!publication.unsafe() && workspace->save() == GpuSaveResult::GpuDirty);
+        } else {
+            assert(publication.unsafe() && workspace->gpuUncertain());
+            assert(workspace->save() == GpuSaveResult::GpuUncertain);
+            assert(publication.recoverAfterQueueIdle()); // mock submitted no GPU work
+        }
+        assert(publication.shutdownAfterQueueIdle()); workspace.reset();
+        std::filesystem::remove_all(root);
+        clean();
+    }
     std::cout << "animation Vulkan batch failure/lifetime tests passed\n";
 }

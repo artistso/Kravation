@@ -7,6 +7,7 @@
 #include "animation/cel_workspace_session.h"
 #include "animation/cel_gpu_workspace.h"
 #include "animation/cel_vulkan_stage.h"
+#include "animation/cel_vulkan_stroke.h"
 #include "layers/tile_types.h"
 #include "layers/stroke_commit_commands.h"
 #include "core/vulkan_queue_sync.h"
@@ -399,6 +400,8 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(strokeBatch.stage(0, 0, stroke.data(), stroke.size()) && strokeBatch.submit(queue) == VK_SUCCESS);
     assert(celBatch.wait(UINT64_MAX) == VK_SUCCESS && celBatch.take(cel));
     assert(strokeBatch.wait(UINT64_MAX) == VK_SUCCESS && strokeBatch.take(strokeImage));
+    CelVulkanPublication publication;
+    assert(publication.install({1, 0, 10, 256, 256, 1}, cel));
 
     VkSamplerCreateInfo si{}; si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     si.magFilter = si.minFilter = VK_FILTER_NEAREST; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -433,25 +436,16 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     VkDescriptorSetAllocateInfo dai{}; dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dai.descriptorPool = descriptors; dai.descriptorSetCount = 1; dai.pSetLayouts = &layout;
     VkDescriptorSet set{}; assert(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
-    VkDescriptorImageInfo infos[] = {{VK_NULL_HANDLE, cel.find(0, 0)->view, VK_IMAGE_LAYOUT_GENERAL},
-                                    {sampler, strokeImage.find(0, 0)->view, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet writes[2]{};
-    for (unsigned i = 0; i < 2; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = set;
-        writes[i].dstBinding = i; writes[i].descriptorCount = 1;
-        writes[i].descriptorType = bindings[i].descriptorType; writes[i].pImageInfo = &infos[i];
-    }
-    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
     VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
-    CelDirtyCoord written{0, 0}; CelGpuWorkspace::WriteTicket write;
-    assert(work->registerGpuWrite(&written, 1, write));
-    assert(work->save() == GpuSaveResult::WritePending);
     VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    CelStrokeTile target{{0, 0}, set};
+    auto recording = CelPublishedStroke::record(*work, publication, device, cmd, pipeline, pipelineLayout,
+        strokeImage.find(0, 0)->view, sampler, VK_IMAGE_LAYOUT_GENERAL, {}, &target, 1);
+    assert(recording && work->save() == GpuSaveResult::WritePending);
     StrokeCommitPush push{0, 0, 256, 256, 0, 1.f, 0};
-    assert(recordStrokeCommit(cmd, pipeline, pipelineLayout, set, push));
     // Exercise the same command path for alpha-locked paint and erasing. A
     // compute dependency is required between the three writes to this tile.
     VkMemoryBarrier between{}; between.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -470,7 +464,8 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
     VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
     assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
-    assert(work->finishGpuWrite(write, true));
+    assert(recording->completeSubmission(true, 1));
+    recording.reset();
     assert(work->save() == GpuSaveResult::GpuDirty);
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     auto expected = stroke;
@@ -479,8 +474,6 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
         if (expected[i + 7]) { expected[i + 1] = 0x35; expected[i + 7] = 0x35; }
     }
     std::mutex queueMutex;
-    CelVulkanPublication publication;
-    assert(publication.install({1, 0, 10, 256, 256, 1}, cel));
     CelPublishedStageTile stageSource{{0, 0}, 123};
     auto invalidSource = stageSource; invalidSource.coord.x = 1;
     assert(stagePublishedCelDirtyTiles(*work, publication, physical, device, family, queue, queueMutex, &invalidSource, 1, budget)
