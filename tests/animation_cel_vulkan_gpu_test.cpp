@@ -12,6 +12,7 @@
 #include "animation/cel_vulkan_composite.h"
 #include "layers/tile_types.h"
 #include "layers/stroke_commit_commands.h"
+#include "layers/composite_tile_copy.h"
 #include "core/vulkan_queue_sync.h"
 #include <vulkan/vulkan.h>
 #include <cassert>
@@ -55,11 +56,11 @@ static Buffer makeHostBuffer(VkPhysicalDevice physical, VkDevice device, VkBuffe
     return b;
 }
 struct Image { VkImage image{}; VkDeviceMemory memory{}; };
-static Image makeImage(VkPhysicalDevice physical, VkDevice device) {
+static Image makeImage(VkPhysicalDevice physical, VkDevice device, std::uint32_t width = 256, std::uint32_t height = 256) {
     Image image;
     VkImageCreateInfo info{}; info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.imageType = VK_IMAGE_TYPE_2D; info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-    info.extent = {256, 256, 1}; info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.extent = {width, height, 1}; info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE; info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -284,6 +285,8 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     const CelUploadInfo info{1, 0, 10, 256, 256, 1};
     assert(publication.install(info, cel));
     Image accum = makeImage(physical, device), clip = makeImage(physical, device);
+    constexpr std::uint32_t canvasW = 259, canvasH = 258;
+    Image canvas = makeImage(physical, device, canvasW, canvasH);
     auto createView = [&](VkImage image) {
         VkImageViewCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ci.image = image; ci.viewType = VK_IMAGE_VIEW_TYPE_2D; ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -327,7 +330,7 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     VkDescriptorSetAllocateInfo dai{}; dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dai.descriptorPool = descriptors; dai.descriptorSetCount = 1; dai.pSetLayouts = &layout;
     VkDescriptorSet set{}; assert(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
-    Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, TILE_BYTE_SIZE);
+    Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, canvasW * canvasH * 8u);
     VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
@@ -352,14 +355,34 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     auto composite = CelPublishedComposite::record(publication, info, 0, 0, device, cmd, pipeline, pipelineLayout,
         set, sampler, accumView, clipView, 0.5f);
     assert(composite);
+    VkImageMemoryBarrier toCopy[2]{};
+    toCopy[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toCopy[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; toCopy[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    toCopy[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL; toCopy[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toCopy[0].srcQueueFamilyIndex = toCopy[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toCopy[0].image = accum.image; toCopy[0].subresourceRange = imageRange;
+    toCopy[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toCopy[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; toCopy[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toCopy[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toCopy[1].srcQueueFamilyIndex = toCopy[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toCopy[1].image = canvas.image; toCopy[1].subresourceRange = imageRange;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, toCopy);
+    vkCmdClearColorImage(cmd, canvas.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &imageRange);
+    VkMemoryBarrier writeBarrier{}; writeBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    writeBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; writeBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &writeBarrier, 0, nullptr, 0, nullptr);
+    assert(recordCompositeTileCopy(cmd, accum.image, canvas.image, canvasW, canvasH, 0, 0));
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &writeBarrier, 0, nullptr, 0, nullptr);
+    assert(recordCompositeTileCopy(cmd, accum.image, canvas.image, canvasW, canvasH, 1, 1));
+    assert(!recordCompositeTileCopy(cmd, accum.image, canvas.image, canvasW, canvasH, 2, 0));
     VkImageMemoryBarrier read{}; read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    read.oldLayout = read.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; read.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     read.srcQueueFamilyIndex = read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    read.image = accum.image; read.subresourceRange = imageRange;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &read);
-    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {256, 256, 1};
-    vkCmdCopyImageToBuffer(cmd, accum.image, VK_IMAGE_LAYOUT_GENERAL, output.buffer, 1, &copy);
+    read.image = canvas.image; read.subresourceRange = imageRange;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &read);
+    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {canvasW, canvasH, 1};
+    vkCmdCopyImageToBuffer(cmd, canvas.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &copy);
     VkBufferMemoryBarrier host{}; host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; host.buffer = output.buffer; host.size = VK_WHOLE_SIZE;
@@ -372,9 +395,12 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     assert(composite->completeSubmission(true, 1)); composite.reset();
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     auto* result = static_cast<const std::uint8_t*>(output.mapped);
-    for (std::size_t i = 0; i < TILE_BYTE_SIZE; i += 8) {
-        assert(result[i] == 0 && result[i + 1] == 0x34 && result[i + 2] == 0 && result[i + 3] == 0 &&
-            result[i + 4] == 0 && result[i + 5] == 0 && result[i + 6] == 0 && result[i + 7] == 0x34);
+    for (std::uint32_t y = 0; y < canvasH; ++y) for (std::uint32_t x = 0; x < canvasW; ++x) {
+        const auto i = (static_cast<std::size_t>(y) * canvasW + x) * 8;
+        const bool covered = (x < 256 && y < 256) || (x >= 256 && y >= 256);
+        const std::uint8_t value = covered ? 0x34 : 0;
+        assert(result[i] == 0 && result[i + 1] == value && result[i + 2] == 0 && result[i + 3] == 0 &&
+            result[i + 4] == 0 && result[i + 5] == 0 && result[i + 6] == 0 && result[i + 7] == value);
     }
     vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkUnmapMemory(device, output.memory); vkDestroyBuffer(device, output.buffer, nullptr); vkFreeMemory(device, output.memory, nullptr);
@@ -383,6 +409,7 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     vkDestroySampler(device, sampler, nullptr); vkDestroyImageView(device, accumView, nullptr); vkDestroyImageView(device, clipView, nullptr);
     vkDestroyImage(device, accum.image, nullptr); vkFreeMemory(device, accum.memory, nullptr);
     vkDestroyImage(device, clip.image, nullptr); vkFreeMemory(device, clip.memory, nullptr);
+    vkDestroyImage(device, canvas.image, nullptr); vkFreeMemory(device, canvas.memory, nullptr);
     assert(publication.collectCompleted(1) && publication.shutdownAfterQueueIdle());
     cel.reset(); // all consumers have completed
 }

@@ -3,6 +3,7 @@
 #include "layers/flipbook_sequence_guard.h"
 #include "layers/stroke_commit_commands.h"
 #include "layers/fallback_composite_commands.h"
+#include "layers/composite_tile_copy.h"
 
 #include "core/vulkan_context.h"
 #include "diag/diag_android.h"
@@ -1261,22 +1262,10 @@ bool LayerDocument::recordComposite(
         transition(cmd, scratch_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        const uint32_t originX = static_cast<uint32_t>(std::max(coord.tx, 0)) * TILE_SIZE;
-        const uint32_t originY = static_cast<uint32_t>(std::max(coord.ty, 0)) * TILE_SIZE;
-        if (originX >= canvasW_ || originY >= canvasH_) {
+        if (!recordCompositeTileCopy(cmd, scratch_.image, canvas.vkImage,
+                                     canvasW_, canvasH_, coord.tx, coord.ty)) {
             flattened_.insert(coord);
             continue;
-        }
-        const uint32_t copyW = std::min(TILE_SIZE, canvasW_ - originX);
-        const uint32_t copyH = std::min(TILE_SIZE, canvasH_ - originY);
-        if (copyW > 0 && copyH > 0) {
-            VkImageCopy region = {};
-            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.dstOffset = {static_cast<int32_t>(originX), static_cast<int32_t>(originY), 0};
-            region.extent = {copyW, copyH, 1};
-            vkCmdCopyImage(cmd, scratch_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           canvas.vkImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         }
         flattened_.insert(coord);
         memoryBarrier(cmd, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,

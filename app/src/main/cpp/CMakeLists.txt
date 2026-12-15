@@ -26,6 +26,7 @@ add_library(artengine_native SHARED
     layers/vulkan_tile_pool.cpp
     layers/stroke_commit_commands.cpp
     layers/fallback_composite_commands.cpp
+    layers/composite_tile_copy.cpp
     layers/layer_document.cpp
     layers/layer_effects.cpp
     storage/document_serializer.cpp

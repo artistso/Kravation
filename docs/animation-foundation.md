@@ -379,6 +379,21 @@ GPU tiles, has no undo or dynamic sparse growth, and has not been tested for
 Android lifecycle, process death or real-device GPU failures. Independent cels
 remain disconnected from the live canvas and should not be used for real artwork.
 
+## Composited tile-to-canvas copy (experimental)
+
+The painting renderer and offscreen cel compositor now use the same command
+recorder to copy a 256×256 composited tile into its canvas position, clipping
+at the right and bottom edges. Host tests check offsets, clipping, out-of-bounds
+rejection and very large coordinates. The software-Vulkan test composites a
+published cel into a 259×258 private canvas image and verifies a full tile, a
+3×2 edge tile and the untouched area between them, with validation enabled.
+
+This only records the Vulkan copy. Callers still own canvas clearing, image
+layouts, queue-family transfers, barriers, GPU submission/fence tracking,
+GLES handoff, resource lifetimes and error handling. The image in the test is
+private and offscreen—not the app's AHardwareBuffer or visible Android canvas.
+There is still no live cel integration or real-device lifecycle verification.
+
 ## Published-cel fallback compositing (experimental)
 
 `CelPublishedComposite` records a normal-blend tile composite from the active
