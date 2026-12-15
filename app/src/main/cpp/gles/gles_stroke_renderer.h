@@ -12,6 +12,7 @@
 class GlesStrokeRenderer {
 private:
     EGLContext boundEglContext_ = EGL_NO_CONTEXT;
+    EGLDisplay boundEglDisplay_ = EGL_NO_DISPLAY;
 
     GLuint stampProgram_ = 0;
     GLuint stampVao_ = 0;

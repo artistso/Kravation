@@ -1,4 +1,5 @@
 #include "interop/ahb_interop.h"
+#include "interop/egl_object_ownership.h"
 #include "core/vulkan_context.h"
 
 #include "diag/diag_android.h"
@@ -11,7 +12,16 @@ bool SharedStrokeSurface::create(uint32_t w, uint32_t h, const VulkanContext& vk
         return false;
     }
 
+    const EGLDisplay dpy = eglGetCurrentDisplay();
+    const EGLContext context = eglGetCurrentContext();
+    if (dpy == EGL_NO_DISPLAY || context == EGL_NO_CONTEXT) {
+        LOGE("SharedStrokeSurface::create called without a current EGL display/context");
+        return false;
+    }
+
     destroy(vkCtx.device);
+    ownerEglDisplay = dpy;
+    ownerEglContext = context;
 
     width = w;
     height = h;
@@ -41,13 +51,6 @@ bool SharedStrokeSurface::create(uint32_t w, uint32_t h, const VulkanContext& vk
 
     if (!pfnGetNativeClientBuffer || !pfnCreateImageKHR || !pfnImageTargetTex2D) {
         LOGE("Missing EGL_ANDROID_get_native_client_buffer / OES_EGL_image proc addresses");
-        destroy(vkCtx.device);
-        return false;
-    }
-
-    EGLDisplay dpy = eglGetCurrentDisplay();
-    if (dpy == EGL_NO_DISPLAY) {
-        LOGE("SharedStrokeSurface::create called without an active EGLDisplay");
         destroy(vkCtx.device);
         return false;
     }
@@ -209,28 +212,35 @@ bool SharedStrokeSurface::create(uint32_t w, uint32_t h, const VulkanContext& vk
 }
 
 void SharedStrokeSurface::destroyGl() {
-    if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
-        if (glFbo != 0) {
-            glDeleteFramebuffers(1, &glFbo);
-        }
-        if (glTexture != 0) {
-            glDeleteTextures(1, &glTexture);
-        }
+    const EGLContext currentContext = eglGetCurrentContext();
+    const EGLDisplay currentDisplay = eglGetCurrentDisplay();
+    if (ownsCurrentGlContext(ownerEglContext, ownerEglDisplay, currentContext,
+                             currentDisplay, EGL_NO_CONTEXT, EGL_NO_DISPLAY)) {
+        if (glFbo != 0) glDeleteFramebuffers(1, &glFbo);
+        if (glTexture != 0) glDeleteTextures(1, &glTexture);
+    } else if (glFbo != 0 || glTexture != 0) {
+        // These names belong to another context. Deleting them here can delete
+        // unrelated objects in the current context. They may survive until the
+        // original context/share group is destroyed.
+        LOGE("SharedStrokeSurface GL names abandoned outside owning context");
     }
     glFbo = 0;
     glTexture = 0;
 
     if (eglImage != EGL_NO_IMAGE_KHR) {
-        EGLDisplay dpy = eglGetCurrentDisplay();
-        if (dpy != EGL_NO_DISPLAY) {
+        if (ownsCurrentEglDisplay(ownerEglDisplay, currentDisplay, EGL_NO_DISPLAY)) {
             auto pfnDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
                 eglGetProcAddress("eglDestroyImageKHR"));
-            if (pfnDestroyImageKHR) {
-                pfnDestroyImageKHR(dpy, eglImage);
+            if (!pfnDestroyImageKHR || !pfnDestroyImageKHR(ownerEglDisplay, eglImage)) {
+                LOGE("SharedStrokeSurface EGLImage destruction failed");
             }
+        } else {
+            LOGE("SharedStrokeSurface EGLImage abandoned outside owning display");
         }
         eglImage = EGL_NO_IMAGE_KHR;
     }
+    ownerEglContext = EGL_NO_CONTEXT;
+    ownerEglDisplay = EGL_NO_DISPLAY;
 }
 
 void SharedStrokeSurface::destroy(VkDevice vkDevice) {

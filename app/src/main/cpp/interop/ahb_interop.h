@@ -18,6 +18,8 @@ struct SharedStrokeSurface {
 
     // OpenGL ES side (for GLFrontBufferedRenderer & multi-buffered canvas display)
     EGLImageKHR eglImage = EGL_NO_IMAGE_KHR;
+    EGLDisplay ownerEglDisplay = EGL_NO_DISPLAY;
+    EGLContext ownerEglContext = EGL_NO_CONTEXT;
     GLuint glTexture = 0;
     GLuint glFbo = 0;
 

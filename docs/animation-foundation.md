@@ -555,6 +555,24 @@ state-machine tests cover the decision logic; Android compositor failure injecti
 and lifecycle tests have not been performed. Other rendering paths, GLES context
 loss, compositor initialization and device-wide teardown are not fully guarded.
 
+## EGL object name ownership during recreation
+
+Each shared surface records the EGL context and display used to create its
+GLES objects. Cleanup deletes its framebuffer and texture names only if that
+same context and display are current; otherwise those names are abandoned
+instead of being deleted in a different context. EGLImage destruction is
+attempted only when its recorded display is current. The GLES renderer also
+checks both handles, and clears old or partially initialized object names
+before rebuilding, without deleting them in a different context. Host tests
+cover the handle-matching policy, not real EGL drivers.
+
+This is a narrow wrong-context-deletion guard. Abandoned objects or images can
+remain allocated; handle equality cannot detect a recycled EGL handle or prove
+context lifetime, sharing, GPU completion, or the validity of a display. It
+does not synchronize old GLES work, protect JNI callback lifetimes, or provide
+context-loss recovery. Lifecycle and real-device testing remain outstanding;
+the independent-cel workspace is not connected to the live canvas.
+
 ## Shared-surface Vulkan retirement
 
 The live layer document can submit Vulkan commands using the same shared

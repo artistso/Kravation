@@ -1,3 +1,4 @@
+#include "interop/egl_object_ownership.h"
 #include "gles/gles_stroke_renderer.h"
 #include "interop/native_fence_export.h"
 #include "interop/native_fence_wait.h"
@@ -135,7 +136,8 @@ void uploadR8(GLuint tex, int dim, const uint8_t* pixels, bool repeat) {
 
 bool GlesStrokeRenderer::isContextCurrent() const {
     EGLContext cur = eglGetCurrentContext();
-    return cur != EGL_NO_CONTEXT && cur == boundEglContext_ && stampProgram_ != 0;
+    return ownsCurrentGlContext(boundEglContext_, boundEglDisplay_, cur,
+                                eglGetCurrentDisplay(), EGL_NO_CONTEXT, EGL_NO_DISPLAY) && stampProgram_ != 0;
 }
 
 void GlesStrokeRenderer::createProceduralBrushTextures() {
@@ -211,13 +213,19 @@ bool GlesStrokeRenderer::ensureInitialized(AAssetManager* assetManager) {
         return false;
     }
 
-    if (currentCtx == boundEglContext_ && stampProgram_ != 0 && blitProgram_ != 0) {
+    EGLDisplay currentDisplay = eglGetCurrentDisplay();
+    if (currentDisplay == EGL_NO_DISPLAY) return false;
+    if (ownsCurrentGlContext(boundEglContext_, boundEglDisplay_, currentCtx,
+                             currentDisplay, EGL_NO_CONTEXT, EGL_NO_DISPLAY) &&
+        stampProgram_ != 0 && blitProgram_ != 0) {
         return true;
     }
 
+    // Clean up a partial initialization only in its owning context. A context
+    // change discards old names rather than applying them to the new context.
+    destroyGl();
     boundEglContext_ = currentCtx;
-    stampProgram_ = 0;
-    blitProgram_ = 0;
+    boundEglDisplay_ = currentDisplay;
 
     pfnEglCreateSyncKHR_ = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(
         eglGetProcAddress("eglCreateSyncKHR"));
@@ -554,7 +562,8 @@ void GlesStrokeRenderer::clearFboTransparent(GLuint fbo, uint32_t w, uint32_t h)
 }
 
 void GlesStrokeRenderer::destroyGl() {
-    if (eglGetCurrentContext() != EGL_NO_CONTEXT && eglGetCurrentContext() == boundEglContext_) {
+    if (ownsCurrentGlContext(boundEglContext_, boundEglDisplay_, eglGetCurrentContext(),
+                             eglGetCurrentDisplay(), EGL_NO_CONTEXT, EGL_NO_DISPLAY)) {
         glDeleteTextures(kShapeCount, shapeTextures_);
         glDeleteTextures(kGrainCount, grainTextures_);
         if (stampInstanceVbo_) glDeleteBuffers(1, &stampInstanceVbo_);
@@ -576,4 +585,5 @@ void GlesStrokeRenderer::destroyGl() {
     blitVao_ = 0;
     blitProgram_ = 0;
     boundEglContext_ = EGL_NO_CONTEXT;
+    boundEglDisplay_ = EGL_NO_DISPLAY;
 }
