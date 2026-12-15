@@ -65,9 +65,11 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
-    // Export runs off the main thread; keep destruction from freeing its native
-    // context between reading the handle and returning from JNI.
-    private val frameExportLifetimeLock = Any()
+    // Every public method using this handle holds the bridge monitor from the
+    // handle read until JNI returns. releaseEngine holds the same monitor, so
+    // a queued callback cannot use a handle after native destruction. Do not
+    // call out to other threads while holding it; JNI may still block on GPU or
+    // I/O. The direct point buffer does not contain or expose the handle.
     private var nativeHandle: Long = nativeCreateEngine(assetManager)
 
     // Pre-allocated direct off-heap buffer used exclusively on the GL callback thread (zero GC)
@@ -76,22 +78,27 @@ class NativeRendererBridge(assetManager: AssetManager) {
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
 
+    @Synchronized
     fun getGpuStatus(): String {
         val h = nativeHandle
         return if (h != 0L) nativeGetGpuStatus(h) else "Destroyed"
     }
 
+    @Synchronized
     fun pullNativeDiagnostics(): String = nativePullDiagnostics()
 
+    @Synchronized
     fun pullEngineSnapshot(): String {
         val h = nativeHandle
         return if (h != 0L) nativePullEngineSnapshot(h) else "renderer=destroyed\nvulkan=destroyed\n"
     }
 
+    @Synchronized
     fun clearNativeDiagnostics() {
         nativeClearDiagnostics()
     }
 
+    @Synchronized
     fun applyBrushPreset(
         baseRadiusPx: Float,
         spacingRatio: Float,
@@ -130,6 +137,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun setViewport(
         canvasToScreen: FloatArray,
         screenToCanvas: FloatArray,
@@ -154,6 +162,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun beginStrokeOnGlThread() {
         val h = nativeHandle
         if (h != 0L) {
@@ -161,6 +170,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun drawFrontBufferBatchOnGlThread(
         logicalWidth: Int,
         logicalHeight: Int,
@@ -186,6 +196,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun commitStrokeAndDrawMultiBufferOnGlThread(
         logicalWidth: Int,
         logicalHeight: Int,
@@ -210,21 +221,25 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun undoOnGlThread(): Boolean {
         val h = nativeHandle
         return h != 0L && nativeUndoStroke(h)
     }
 
+    @Synchronized
     fun redoOnGlThread(): Boolean {
         val h = nativeHandle
         return h != 0L && nativeRedoStroke(h)
     }
 
+    @Synchronized
     fun packHistoryCounts(): Int {
         val h = nativeHandle
         return if (h != 0L) nativePackHistoryCounts(h) else 0
     }
 
+    @Synchronized
     fun cancelStrokeOnGlThread() {
         val h = nativeHandle
         if (h != 0L) {
@@ -232,6 +247,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun clearCanvasOnGlThread() {
         val h = nativeHandle
         if (h != 0L) {
@@ -239,6 +255,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun releaseGlResourcesOnGlThread() {
         val h = nativeHandle
         if (h != 0L) {
@@ -246,6 +263,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun setAvailMem(availMem: Long) {
         val h = nativeHandle
         if (h != 0L && availMem > 0L) {
@@ -253,134 +271,158 @@ class NativeRendererBridge(assetManager: AssetManager) {
         }
     }
 
+    @Synchronized
     fun layerGeneration(): Int {
         val h = nativeHandle
         return if (h != 0L) nativeLayerGeneration(h) else 0
     }
 
+    @Synchronized
     fun copyLayers(out: IntArray): Int {
         val h = nativeHandle
         if (h == 0L || out.size < LAYER_STRIDE) return 0
         return nativeCopyLayers(h, out)
     }
 
+    @Synchronized
     fun addLayer(): Int {
         val h = nativeHandle
         return if (h != 0L) nativeAddLayer(h) else 0
     }
 
+    @Synchronized
     fun setFlipbookLayer(id: Int, onionSkin: Boolean): Boolean {
         val h = nativeHandle
         return h != 0L && nativeSetFlipbookLayer(h, id, onionSkin)
     }
 
+    @Synchronized
     fun addFlipbookLayer(): Int {
         val h = nativeHandle
         return if (h != 0L) nativeAddFlipbookLayer(h) else 0
     }
 
+    @Synchronized
     fun deleteLayer(id: Int): Boolean {
         val h = nativeHandle
         return h != 0L && nativeDeleteLayer(h, id)
     }
 
+    @Synchronized
     fun selectLayer(id: Int) {
         val h = nativeHandle
         if (h != 0L) nativeSelectLayer(h, id)
     }
 
+    @Synchronized
     fun moveLayer(id: Int, hudDelta: Int) {
         val h = nativeHandle
         if (h != 0L) nativeMoveLayer(h, id, hudDelta)
     }
 
+    @Synchronized
     fun setLayerVisible(id: Int, visible: Boolean) {
         val h = nativeHandle
         if (h != 0L) nativeSetLayerVisible(h, id, visible)
     }
 
+    @Synchronized
     fun setLayerAlphaLock(id: Int, locked: Boolean) {
         val h = nativeHandle
         if (h != 0L) nativeSetLayerAlphaLock(h, id, locked)
     }
 
+    @Synchronized
     fun setLayerClipping(id: Int, clipping: Boolean) {
         val h = nativeHandle
         if (h != 0L) nativeSetLayerClipping(h, id, clipping)
     }
 
+    @Synchronized
     fun setLayerOpacity(id: Int, opacity: Float) {
         val h = nativeHandle
         if (h != 0L) nativeSetLayerOpacity(h, id, opacity)
     }
 
+    @Synchronized
     fun setLayerBlendMode(id: Int, mode: Int) {
         val h = nativeHandle
         if (h != 0L) nativeSetLayerBlendMode(h, id, mode)
     }
 
+    @Synchronized
     fun bindProject(directory: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeBindProject(h, directory)
     }
 
+    @Synchronized
     fun flushPendingSaves(thumbnailWebp: ByteArray?): Boolean {
         val h = nativeHandle
         return h != 0L && nativeFlushPendingSaves(h, thumbnailWebp)
     }
 
+    @Synchronized
     fun retireDocument(thumbnailWebp: ByteArray?): Boolean {
         val h = nativeHandle
         return h != 0L && nativeRetireDocument(h, thumbnailWebp)
     }
 
+    @Synchronized
     fun manifestJson(): String {
         val h = nativeHandle
         return if (h != 0L) nativeManifestJson(h) else ""
     }
 
+    @Synchronized
     fun exportArtdoc(destPath: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeExportArtdoc(h, destPath)
     }
 
-    fun exportFlipbookFramePng(layerId: Int, directory: String, destPath: String): Boolean =
-        synchronized(frameExportLifetimeLock) {
-            val h = nativeHandle
-            h != 0L && nativeExportFlipbookFramePng(h, layerId, directory, destPath)
-        }
-
-    fun prepareFlipbookSequence(directory: String, ids: IntArray): Long = synchronized(frameExportLifetimeLock) {
+    @Synchronized
+    fun exportFlipbookFramePng(layerId: Int, directory: String, destPath: String): Boolean {
         val h = nativeHandle
-        if (h != 0L) nativePrepareFlipbookSequence(h, directory, ids) else -1L
+        return h != 0L && nativeExportFlipbookFramePng(h, layerId, directory, destPath)
     }
 
-    fun exportFlipbookSequenceFrame(directory: String, ids: IntArray, generation: Long, id: Int, dest: String): Boolean =
-        synchronized(frameExportLifetimeLock) {
-            val h = nativeHandle
-            h != 0L && nativeExportFlipbookSequenceFrame(h, directory, ids, generation, id, dest)
-        }
-
-    fun checkFlipbookSequence(directory: String, ids: IntArray, generation: Long): Boolean = synchronized(frameExportLifetimeLock) {
+    @Synchronized
+    fun prepareFlipbookSequence(directory: String, ids: IntArray): Long {
         val h = nativeHandle
-        h != 0L && nativeCheckFlipbookSequence(h, directory, ids, generation)
+        return if (h != 0L) nativePrepareFlipbookSequence(h, directory, ids) else -1L
     }
 
+    @Synchronized
+    fun exportFlipbookSequenceFrame(directory: String, ids: IntArray, generation: Long, id: Int, dest: String): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeExportFlipbookSequenceFrame(h, directory, ids, generation, id, dest)
+    }
+
+    @Synchronized
+    fun checkFlipbookSequence(directory: String, ids: IntArray, generation: Long): Boolean {
+        val h = nativeHandle
+        return h != 0L && nativeCheckFlipbookSequence(h, directory, ids, generation)
+    }
+
+    @Synchronized
     fun exportPng(destPath: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeExportPng(h, destPath)
     }
 
+    @Synchronized
     fun exportDirectory(directory: String, destPath: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeExportDirectory(h, directory, destPath)
     }
 
+    @Synchronized
     fun importArtdoc(zipPath: String, destDirectory: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeImportArtdoc(h, zipPath, destDirectory)
     }
 
+    @Synchronized
     fun beginImageImport(
         directory: String,
         width: Int,
@@ -397,62 +439,71 @@ class NativeRendererBridge(assetManager: AssetManager) {
         )
     }
 
+    @Synchronized
     fun importImageTile(tx: Int, ty: Int, width: Int, height: Int, rgba: ByteArray): Boolean {
         val h = nativeHandle
         return h != 0L && nativeImportImageTile(h, tx, ty, width, height, rgba)
     }
 
+    @Synchronized
     fun finishImageImport() {
         val h = nativeHandle
         if (h != 0L) nativeFinishImageImport(h)
     }
 
+    @Synchronized
     fun renderPreview(edge: Int): IntArray? {
         val h = nativeHandle
         if (h == 0L) return null
         return nativeRenderPreview(h, edge)
     }
 
+    @Synchronized
     fun sampleCanvas(x: Float, y: Float): Int {
         val h = nativeHandle
         return if (h != 0L) nativeSampleColor(h, x, y) else 0
     }
 
+    @Synchronized
     fun setErasing(erasing: Boolean) {
         val h = nativeHandle
         if (h != 0L) nativeSetErasing(h, erasing)
     }
 
+    @Synchronized
     fun setDocumentTitle(title: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeSetTitle(h, title)
     }
 
+    @Synchronized
     fun renameLayer(id: Int, name: String): Boolean {
         val h = nativeHandle
         return h != 0L && nativeRenameLayer(h, id, name)
     }
 
+    @Synchronized
     fun duplicateLayer(id: Int): Int {
         val h = nativeHandle
         return if (h != 0L) nativeDuplicateLayer(h, id) else 0
     }
 
+    @Synchronized
     fun releaseEngine() {
-        synchronized(frameExportLifetimeLock) {
-            val h = nativeHandle
-            if (h != 0L) {
-                nativeHandle = 0L
-                nativeDestroyEngine(h)
-            }
+        val h = nativeHandle
+        if (h != 0L) {
+            nativeHandle = 0L
+            nativeDestroyEngine(h)
         }
     }
 
+    @Synchronized
     fun setQuickShapeEnabled(enabled: Boolean) {
         val h = nativeHandle
         if (h != 0L) nativeSetQuickShapeEnabled(h, enabled)
     }
 
+    @Synchronized
     fun triggerQuickShapeSnapOnGlThread(
         logicalWidth: Int,
         logicalHeight: Int,
@@ -474,16 +525,19 @@ class NativeRendererBridge(assetManager: AssetManager) {
         )
     }
 
+    @Synchronized
     fun setGuideMode(mode: Int) {
         val h = nativeHandle
         if (h != 0L) nativeSetGuideMode(h, mode)
     }
 
+    @Synchronized
     fun beginEffectSessionOnGlThread(): Boolean {
         val h = nativeHandle
         return h != 0L && nativeBeginEffectSession(h)
     }
 
+    @Synchronized
     fun updateFilterPreviewOnGlThread(
         kind: Int,
         hueDeg: Float,
@@ -505,6 +559,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         )
     }
 
+    @Synchronized
     fun applyLiquifyStepOnGlThread(
         mode: Int,
         brushX: Float,
@@ -521,11 +576,13 @@ class NativeRendererBridge(assetManager: AssetManager) {
         )
     }
 
+    @Synchronized
     fun resetLiquifyPreviewOnGlThread(): Boolean {
         val h = nativeHandle
         return h != 0L && nativeResetLiquifyPreview(h)
     }
 
+    @Synchronized
     fun commitEffectSessionOnGlThread(
         isLiquify: Boolean,
         kind: Int,
@@ -548,6 +605,7 @@ class NativeRendererBridge(assetManager: AssetManager) {
         )
     }
 
+    @Synchronized
     fun cancelEffectSessionOnGlThread() {
         val h = nativeHandle
         if (h != 0L) nativeCancelEffectSession(h)

@@ -555,6 +555,26 @@ state-machine tests cover the decision logic; Android compositor failure injecti
 and lifecycle tests have not been performed. Other rendering paths, GLES context
 loss, compositor initialization and device-wide teardown are not fully guarded.
 
+## Android bridge native-handle lifetime
+
+All public `NativeRendererBridge` operations use the same JVM object monitor,
+including rendering callbacks, exports, and `releaseEngine`. The monitor is
+held from reading the private native handle until the JNI call returns. Release
+sets the handle to zero under that monitor before native destruction; a later
+queued bridge call observes the destroyed state instead of entering JNI with a
+stale pointer. The preallocated point-buffer getter is handle-independent.
+A JVM unit test inspects the compiled public bridge methods to catch missing
+monitor declarations; it does not execute the Android native renderer.
+
+This is bridge-level handle lifetime serialization, not cancellation of queued
+callbacks, save completion, EGL context ownership, GPU completion, or general
+Android lifecycle recovery. An in-flight JNI operation may block release, and
+release can in turn block later bridge calls; native GPU and storage waits can
+be long or unbounded. Main-thread responsiveness, device loss, process death,
+actual callback ordering, and Android lifecycle behavior still require device
+testing. Callers must not bypass the bridge or expose its private handle.
+Independent cels remain disconnected from the live canvas.
+
 ## EGL object name ownership during recreation
 
 Each shared surface records the EGL context and display used to create its
