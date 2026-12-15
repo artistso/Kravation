@@ -763,6 +763,28 @@ projects: they do not understand their contents and some older exporters could
 silently omit them. Archive validation is not a guarantee against all malicious
 ZIPs or concurrent filesystem modification.
 
+## Live painting stroke recording failure guard
+
+An independent review identified a live painting path where failure to begin a
+stroke command buffer returned the same `-1` used for a synchronously completed
+operation, without setting the document fault or closing the still-owned GLES
+fence. JNI could then clear the active stroke as if it had committed. The layer
+stroke path now latches the document fault and closes the owned producer fd on
+command-buffer begin/end, missing target, tile-allocation, descriptor-allocation,
+or recorder failure. It stops after a faulted submission; JNI's existing fault
+check returns without clearing that stroke, and guarded save/retire refuse the
+faulted document. Intermediate exported fds are closed after the previous batch
+is retired. Composite begin/end failures also latch the fault. Fence waiting now
+accepts `-1` as completed but rejects other negative values.
+
+Host tests exercise the injected result/fd decision logic, including fd zero and
+negative sentinels. They do not inject failures into LayerDocument/JNI on Android
+or verify saved pixels on a device. The change freezes work; it does not roll
+back earlier batches, guarantee recovery, or protect a process kill. Other
+recording/compositing failure paths, pause queue barriers, GLES context loss,
+foreign queue-family support, persistence reconciliation and device testing are
+still open. Independent cel editing remains disconnected from the live canvas.
+
 ## Live stroke readback completion guard
 
 The painting worker now consumes mapped stroke readback only after a successful

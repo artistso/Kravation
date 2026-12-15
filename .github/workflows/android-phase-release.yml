@@ -60,6 +60,7 @@ jobs:
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/submit_fence_state_host_test.cpp -o /tmp/submit_fence_state_host_test && /tmp/submit_fence_state_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -pthread -I app/src/main/cpp tests/gpu_completion_health_host_test.cpp -o /tmp/gpu_completion_health_host_test && /tmp/gpu_completion_health_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/stroke_commit_commands_host_test.cpp app/src/main/cpp/layers/stroke_commit_commands.cpp -o /tmp/stroke_commit_commands_host_test && /tmp/stroke_commit_commands_host_test
+          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/stroke_recording_failure_host_test.cpp -o /tmp/stroke_recording_failure_host_test && /tmp/stroke_recording_failure_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/fallback_composite_commands_host_test.cpp app/src/main/cpp/layers/fallback_composite_commands.cpp -o /tmp/fallback_composite_commands_host_test && /tmp/fallback_composite_commands_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/composite_tile_copy_host_test.cpp app/src/main/cpp/layers/composite_tile_copy.cpp -o /tmp/composite_tile_copy_host_test && /tmp/composite_tile_copy_host_test
           g++ -std=c++20 -I app/src/main/cpp tests/animation_exposure_host_test.cpp -o /tmp/animation_exposure_host_test && /tmp/animation_exposure_host_test

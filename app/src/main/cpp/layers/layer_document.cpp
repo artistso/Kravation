@@ -2,6 +2,7 @@
 #include "layers/flipbook_preview.h"
 #include "layers/flipbook_sequence_guard.h"
 #include "layers/stroke_commit_commands.h"
+#include "layers/stroke_recording_failure.h"
 #include "layers/fallback_composite_commands.h"
 #include "layers/composite_tile_copy.h"
 
@@ -1301,20 +1302,18 @@ int LayerDocument::compositeVisible(
         releaseFence();
         return -1;
     }
-    if (!beginGpu(vk)) { releaseFence(); return -1; }
+    if (!beginGpu(vk)) { releaseFence(); noteGpuFailure(VK_ERROR_UNKNOWN); return -1; }
     VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    if (vkBeginCommandBuffer(cmd_, &begin) != VK_SUCCESS) {
-        releaseFence();
-        return -1;
-    }
+    auto checkRecording = [&](VkResult result) {
+        return checkStrokeRecording(result, eglFenceFd,
+            [&](VkResult failure) { noteGpuFailure(failure); }, [](int fd) { close(fd); });
+    };
+    if (!checkRecording(vkBeginCommandBuffer(cmd_, &begin))) return -1;
     const bool drew = recordComposite(cmd_, canvas, visMinTx, visMinTy, visMaxTx, visMaxTy);
-    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
-        releaseFence();
-        return -1;
-    }
+    if (!checkRecording(vkEndCommandBuffer(cmd_))) return -1;
     if (!drew) {
         releaseFence();
         return -1;
@@ -1338,13 +1337,18 @@ int LayerDocument::commitStroke(
     int32_t visMaxTx,
     int32_t visMaxTy
 ) {
-    if (!gpuReady_) return -1;
+    auto checkRecording = [&](VkResult result) {
+        return checkStrokeRecording(result, eglFenceFd,
+            [&](VkResult failure) { noteGpuFailure(failure); }, [](int fd) { close(fd); });
+    };
+    if (!gpuReady_) { checkRecording(VK_ERROR_INITIALIZATION_FAILED); return -1; }
     SparseRasterLayer* layer = selectedLayer();
     if (layer == nullptr || stroke.vkImage == VK_NULL_HANDLE) {
-        return compositeVisible(vk, canvas, eglFenceFd, visMinTx, visMinTy, visMaxTx, visMaxTy);
+        checkRecording(VK_ERROR_INITIALIZATION_FAILED);
+        return -1;
     }
 
-    if (!beginGpu(vk)) { if (eglFenceFd >= 0) close(eglFenceFd); return -1; }
+    if (!beginGpu(vk)) { checkRecording(VK_ERROR_UNKNOWN); return -1; }
     TileRange tiles = tileRangeForAabb(minX, minY, maxX, maxY, canvasW_, canvasH_);
     std::vector<PlannedTile> planned;
     if (!tiles.empty()) {
@@ -1389,7 +1393,10 @@ int LayerDocument::commitStroke(
     bool firstBatch = true;
     while (cursor < planned.size()) {
         if (!firstBatch) {
-            if (!beginGpu(vk)) { if (eglFenceFd >= 0) close(eglFenceFd); return lastFd; }
+            if (!beginGpu(vk)) { checkRecording(VK_ERROR_UNKNOWN); return lastFd; }
+            // beginGpu waited for the previous batch (including readback), so
+            // its exported fd no longer needs to remain open between batches.
+            if (lastFd >= 0) { close(lastFd); lastFd = -1; }
         }
         firstBatch = false;
         size_t snapshots = 0;
@@ -1406,10 +1413,7 @@ int LayerDocument::commitStroke(
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         };
-        if (vkBeginCommandBuffer(cmd_, &begin) != VK_SUCCESS) {
-            undo_.appendReadback(serial, {}, true);
-            return lastFd;
-        }
+        if (!checkRecording(vkBeginCommandBuffer(cmd_, &begin))) return lastFd;
 
         imageBarrier(cmd_, stroke.vkImage, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      0, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -1421,7 +1425,10 @@ int LayerDocument::commitStroke(
             if (!item.existedBefore) {
                 item.handle = layer->getOrCreateTile(item.coord, pool_, cmd_);
             }
-            if (!item.handle.valid()) continue;
+            if (!item.handle.valid()) {
+                checkRecording(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+                return lastFd;
+            }
             pool_.noteUse(item.handle, serial);
             auto live = layer->tiles.find(item.coord);
             if (live != layer->tiles.end()) {
@@ -1458,7 +1465,8 @@ int LayerDocument::commitStroke(
         for (const PlannedTile& item : batch) {
             VkDescriptorSet set = allocateSet(commitLayout_);
             if (set == VK_NULL_HANDLE) {
-                continue;
+                checkRecording(VK_ERROR_OUT_OF_POOL_MEMORY);
+                return lastFd;
             }
             VkDescriptorImageInfo tileInfo = {VK_NULL_HANDLE, item.handle.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo strokeInfo = {sampler_, stroke.vkImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1479,8 +1487,7 @@ int LayerDocument::commitStroke(
             };
             if (!recordStrokeCommit(cmd_, commitPipe_, commitPipeLayout_, set, push)) {
                 // No partial stroke can be safely journaled after a failed recording.
-                noteGpuFailure(VK_ERROR_INITIALIZATION_FAILED);
-                if (eglFenceFd >= 0) close(eglFenceFd);
+                checkRecording(VK_ERROR_INITIALIZATION_FAILED);
                 return lastFd;
             }
         }
@@ -1507,9 +1514,10 @@ int LayerDocument::commitStroke(
         imageBarrier(cmd_, stroke.vkImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                      VK_ACCESS_SHADER_READ_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, local, foreign);
-        vkEndCommandBuffer(cmd_);
+        if (!checkRecording(vkEndCommandBuffer(cmd_))) return lastFd;
         lastFd = submit(vk, cmd_, eglFenceFd, true, std::move(job));
-        eglFenceFd = -1;
+        eglFenceFd = -1; // submit consumes the producer fd on every path
+        if (gpuFaulted()) return lastFd;
         cursor = end;
     }
     return lastFd;

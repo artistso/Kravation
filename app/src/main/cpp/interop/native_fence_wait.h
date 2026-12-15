@@ -5,13 +5,14 @@
 // until EGL confirms that it enqueued/completed the wait so failure can fall
 // back to a CPU wait. If duplication fails, wait on the original instead.
 // The caller must supply a valid current GLES context, a sync_file fd and a CPU
-// wait that checks both completion and fence error status. A negative fd is
-// assumed to mean the producer has ALREADY completed, not an error sentinel.
+// wait that checks both completion and fence error status. Only -1 means the
+// producer has ALREADY completed. Other negative values are errors.
 // This does not recover context/device loss or prove subsequent GLES work.
 template<class Sync, class Duplicate, class Import, class Wait, class Destroy, class CpuWait, class Close>
 bool waitNativeFenceOrCpu(int fd, Sync invalid, Duplicate duplicate, Import import, Wait wait,
                           Destroy destroy, CpuWait cpuWait, Close closeFd) {
-    if (fd < 0) return true;
+    if (fd == -1) return true;
+    if (fd < -1) return false;
     const int backup = duplicate(fd);
     if (backup < 0) {
         const bool ok = cpuWait(fd);

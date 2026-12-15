@@ -17,6 +17,8 @@ int main() {
     auto closeFd = [&](int fd) { calls += fd == 7 ? 'a' : (fd == 8 ? 'b' : '?'); };
     auto run = [&](int fd) { calls.clear(); return waitNativeFenceOrCpu(fd, 0, duplicate, import, wait, destroy, cpuWait, closeFd); };
     assert(run(-1) && calls.empty());
+    assert(!run(-2) && calls.empty());
+    assert(!run(-99) && calls.empty());
     assert(run(7) && calls == "DIWXb"); // imported fd transferred to EGL
     gpuWait = false;
     assert(run(7) && calls == "DIWXCb"); // EGL wait failed, CPU fallback
