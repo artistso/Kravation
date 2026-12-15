@@ -555,6 +555,25 @@ state-machine tests cover the decision logic; Android compositor failure injecti
 and lifecycle tests have not been performed. Other rendering paths, GLES context
 loss, compositor initialization and device-wide teardown are not fully guarded.
 
+## Shared-surface Vulkan retirement
+
+The live layer document can submit Vulkan commands using the same shared
+stroke and canvas buffers as the fallback compositor. Before replacing those
+surfaces on resize/recreation, releasing them, or destroying the engine, the
+engine now waits for device idle under the existing queue synchronization and
+also retires the fallback compositor's tracked submission. If either check
+fails, it reports a sticky interop fault and leaves the surfaces untouched;
+engine destruction retains the engine instead of freeing potentially live
+resources. Host tests cover ordering and failure short-circuiting only.
+
+This is a conservative, potentially unbounded wait on a lifecycle/GL path,
+not a real-time stroke-path wait. It assumes the existing single-queue and
+engine-mutex serialization contracts. It does not wait for outstanding GLES
+work, verify the owning EGL context, fix context-loss cleanup, guarantee JNI
+callback lifetime, or establish Android lifecycle safety. Failure may retain
+resources until process exit. Device, context-loss and driver-failure tests
+are still required; independent cels remain disconnected from the live canvas.
+
 ## Shared-canvas initialization handoff
 
 Creating each shared surface queues a transparent GLES clear. The live renderer

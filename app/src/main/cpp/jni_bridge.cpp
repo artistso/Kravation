@@ -20,6 +20,7 @@
 #include "gles/gles_stroke_renderer.h"
 #include "interop/ahb_interop.h"
 #include "interop/shared_canvas_initialization.h"
+#include "interop/shared_surface_retirement.h"
 #include "layers/layer_document.h"
 #include "layers/tile_types.h"
 #include "liquify/liquify_engine.h"
@@ -77,6 +78,22 @@ struct ArtEngineContext {
     std::vector<BrushStampInstance> predictedStampScratch;
     std::vector<BrushStampInstance> currentStrokeStamps;
 
+    // Called under the engine mutex before replacing or destroying either
+    // shared surface. LayerDocument can submit work referencing the same AHBs
+    // independently of the fallback compositor's tracked submission fence.
+    bool retireSharedSurfaceVulkanUsers() {
+        return ::retireSharedSurfaceVulkanUsers(
+            [&] {
+                if (vulkan.device == VK_NULL_HANDLE) {
+                    return activeStrokeSurface.vkImage == VK_NULL_HANDLE &&
+                        committedCanvasSurface.vkImage == VK_NULL_HANDLE;
+                }
+                return vulkan.queueSync.waitDeviceIdle(vulkan.device) == VK_SUCCESS;
+            },
+            [&] { return vkCompositor.invalidateCachedFramebuffers(vulkan.device); },
+            [&] { document.reportInteropFailure(); });
+    }
+
     bool ensureGpuSurfacesOnGlThread(uint32_t logicalW, uint32_t logicalH) {
         if (document.gpuFaulted()) return false;
         if (!vulkanReady || !assetManager || logicalW == 0 || logicalH == 0) {
@@ -110,8 +127,9 @@ struct ArtEngineContext {
         }
 
         if (needsCreate) {
-            if (!vkCompositor.invalidateCachedFramebuffers(vulkan.device)) {
-                document.reportInteropFailure(); return false;
+            if (!retireSharedSurfaceVulkanUsers()) {
+                LOGE("Cannot retire Vulkan shared-surface users; retaining surfaces");
+                return false;
             }
             if (!activeStrokeSurface.create(canvasW, canvasH, vulkan)) {
                 return false;
@@ -1032,9 +1050,8 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeReleaseGlResources
     auto* ctx = reinterpret_cast<ArtEngineContext*>(handle);
     if (!ctx) return;
     std::lock_guard<std::mutex> lock(ctx->mutex);
-    if (!ctx->vkCompositor.invalidateCachedFramebuffers(ctx->vulkan.device)) {
-        ctx->document.reportInteropFailure();
-        LOGE("Cannot retire fallback compositor; retaining shared surfaces");
+    if (!ctx->retireSharedSurfaceVulkanUsers()) {
+        LOGE("Cannot retire Vulkan shared-surface users; retaining shared surfaces");
         return;
     }
     ctx->activeStrokeSurface.destroy(ctx->vulkan.device);
@@ -1052,11 +1069,10 @@ Java_com_artistso_kravation_bridge_NativeRendererBridge_nativeDestroyEngine(
     if (!ctx) return;
     {
         std::lock_guard<std::mutex> lock(ctx->mutex);
-        if (!ctx->vkCompositor.invalidateCachedFramebuffers(ctx->vulkan.device)) {
-            ctx->document.reportInteropFailure();
-            // Keep the entire engine/device alive: the uncertain submission may
-            // still refer to its surfaces and resources. Process exit reclaims it.
-            LOGE("Cannot prove fallback submission complete; retaining engine until process exit");
+        if (!ctx->retireSharedSurfaceVulkanUsers()) {
+            // Keep the entire engine/device alive when shared-surface Vulkan use
+            // is uncertain. Process exit reclaims it; this is not recovery.
+            LOGE("Cannot retire Vulkan shared-surface users; retaining engine until process exit");
             return;
         }
         ctx->document.shutdown();
