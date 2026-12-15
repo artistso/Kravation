@@ -553,6 +553,64 @@ int main() {
         assert(publication.shutdownAfterQueueIdle()); workspace.reset(); std::filesystem::remove_all(root);
         clean();
     }
+    // A writable switch fills sparse holes privately, saves the old cel first,
+    // and never advances selection/publication on failures.
+    {
+        auto encode = [&](const std::vector<std::uint8_t>& bytes) {
+            std::vector<std::uint8_t> result(LZ4_compressBound(static_cast<int>(bytes.size())));
+            const int n = LZ4_compress_default(reinterpret_cast<const char*>(bytes.data()), reinterpret_cast<char*>(result.data()),
+                static_cast<int>(bytes.size()), static_cast<int>(result.size()));
+            assert(n > 0); result.resize(static_cast<std::size_t>(n)); return result;
+        };
+        char temp[] = "/tmp/kravation-vk-switch-XXXXXX"; assert(mkdtemp(temp));
+        std::filesystem::path root(temp);
+        ProjectIndex project; project.width = 512; project.height = 256; project.settings = {5, 24, 1};
+        project.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, project) == CommitResult::Committed);
+        auto editor = CelEditSession::open(root); assert(editor);
+        assert(editor->createCel(10) && editor->createCel(11) && editor->createCel(12));
+        assert(editor->setExposure(1, 0, 1, 10) && editor->setExposure(1, 1, 2, 11) && editor->setExposure(1, 3, 1, 12));
+        assert(editor->setTile(11, 1, 0, 140, encode(raw)));
+        assert(editor->commit() == EditCommitResult::Committed); editor.reset();
+        auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+        CelVulkanPublication publication; std::mutex mutex;
+        constexpr VkDeviceSize budget = 8 * TILE_BYTE_SIZE;
+        assert(publishBlankCelTiles(*workspace, publication, physical, device, 0, queue, mutex, budget) == CelBlankResult::Published);
+        auto change = [&](Frame frame, VkDeviceSize limit = 8 * TILE_BYTE_SIZE) {
+            return switchWithWritableCelTiles(*workspace, publication, 1, frame, physical, device, 0, queue, mutex, limit);
+        };
+        auto active = [&] {
+            auto use = publication.lockForRecording(); auto info = use.info(); assert(use.images()); use.discard(); return info;
+        };
+        CelDirtyCoord pos{0, 0}; CelGpuWorkspace::WriteTicket ticket;
+        assert(workspace->registerGpuWrite(&pos, 1, ticket) && workspace->finishGpuWrite(ticket, true));
+        assert(change(1) == SwitchResult::GpuDirty && workspace->frame() == 0 && active().cel == 10);
+        CelGpuWorkspace::Snapshot snapshot; assert(workspace->beginReadback(snapshot));
+        assert(workspace->completeReadback(snapshot, {{0, 0, 130, raw.data(), raw.size()}}));
+        assert(putCelBlob(root, 130, encode(std::vector<std::uint8_t>(TILE_BYTE_SIZE, 99)))); // force source save failure
+        assert(change(1) == SwitchResult::SaveFailed && workspace->frame() == 0 && active().cel == 10);
+        assert(workspace->workspaceDirty());
+        assert(workspace->registerGpuWrite(&pos, 1, ticket) && workspace->finishGpuWrite(ticket, true));
+        assert(workspace->beginReadback(snapshot));
+        assert(workspace->completeReadback(snapshot, {{0, 0, 131, raw.data(), raw.size()}}));
+        assert(change(1, 0) == SwitchResult::RendererFailed && workspace->frame() == 0 && active().cel == 10);
+        assert(workspace->workspaceDirty());
+        assert(change(1) == SwitchResult::Switched && workspace->frame() == 1);
+        assert(active().cel == 11 && active().tileCount == 2 && !workspace->workspaceDirty());
+        { auto use = publication.lockForRecording(); assert(use.images()->find(0, 0) && use.images()->find(1, 0)); use.discard(); }
+        auto saved = CelWorkspaceSession::open(root, 1, 0); std::vector<std::uint8_t> encoded;
+        assert(saved && saved->readTile(0, 0, encoded) && encoded == encode(raw)); saved.reset();
+        assert(publication.collectCompleted(0));
+        assert(change(2) == SwitchResult::Switched && workspace->frame() == 2 && active().cel == 11);
+        assert(publication.collectCompleted(0));
+        assert(change(4) == SwitchResult::RendererFailed && workspace->frame() == 2 && active().cel == 11);
+        checkBlankUpload = true; blankCopies = 0;
+        assert(change(3) == SwitchResult::Switched && workspace->frame() == 3 && active().cel == 12);
+        checkBlankUpload = false; assert(blankCopies == 2 && publication.collectCompleted(0));
+        waitOverride = VK_ERROR_OUT_OF_HOST_MEMORY;
+        assert(change(1) == SwitchResult::RendererFailed && workspace->frame() == 3 && active().cel == 12);
+        assert(workspace->gpuUncertain() && workspace->save() == GpuSaveResult::GpuUncertain);
+        assert(publication.shutdownAfterQueueIdle()); workspace.reset(); std::filesystem::remove_all(root); clean();
+    }
     // Real publication and workspace gate around mocked Vulkan command recording.
     for (int failureMode = 0; failureMode < 4; ++failureMode) {
         char temp[] = "/tmp/kravation-vk-stroke-XXXXXX"; assert(mkdtemp(temp));

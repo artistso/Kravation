@@ -36,3 +36,30 @@ CelBlankResult publishSavedCelTiles(CelGpuWorkspace& workspace, CelVulkanPublica
     VkPhysicalDevice physical, VkDevice device, std::uint32_t family, VkQueue queue,
     std::mutex& queueMutex, VkDeviceSize deviceBudget);
 } // namespace animation
+
+namespace animation {
+// Worker-only experimental switch to a *writable* nonblank cel. The sink
+// prepares the complete canvas (maximum 64 tiles) in private GPU images, fills
+// missing sparse tiles with transparency, saves the staged source before
+// publication, then installs only if the publication generation is unchanged.
+// A blank exposure (no cel) is refused rather than silently made editable.
+// A same-frame refresh with unsaved CPU edits is also refused. Failed staging,
+// save or install keeps the old selection/publication; a source save can have
+// succeeded before a failed install. No automatic GPU readback occurs: dirty or
+// pending GPU writes must first be staged explicitly. On upload device/submit/
+// wait uncertainty the workspace is frozen and the caller must retain the
+// device/resources until completion is independently established.
+//
+// Caller serializes ALL workspace accesses and freezes/orders ALL GPU writers
+// for the entire synchronous call; every queue user must share queueMutex.
+// The publication, device and queue must outlive all work, including the
+// previous publication's fence-backed retirement. deviceBudget caps new image
+// allocation only, not staging, CPU buffers, previous/retired sets or driver
+// overhead. The function blocks on disk, compression/decompression and GPU
+// fences; never call from the input, renderer or lifecycle thread. It does not
+// handle GLES fences, canvas invalidation, device recovery, undo or Android.
+// This experimental code must not be used for user artwork.
+SwitchResult switchWithWritableCelTiles(CelGpuWorkspace& workspace, CelVulkanPublication& publication,
+    TrackId track, Frame frame, VkPhysicalDevice physical, VkDevice device,
+    std::uint32_t family, VkQueue queue, std::mutex& queueMutex, VkDeviceSize deviceBudget);
+} // namespace animation

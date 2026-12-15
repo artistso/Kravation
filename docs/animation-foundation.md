@@ -337,6 +337,33 @@ the GPU save gate, and mock tests cover initialization failures and fence
 results. It is not connected to the Android renderer and is not a production
 artwork-save path.
 
+## Writable cel switch handoff (experimental)
+
+`switchWithWritableCelTiles` joins the save-before-switch controller with a
+bounded private Vulkan upload. It prepares all tiles for a nonblank destination
+cel, decodes existing sparse tiles and fills the rest transparently, saves any
+staged source edits before publishing, and changes selection only after a
+successful generation-checked installation. A failed install can occur after a
+successful source save. Blank exposures are refused rather than silently
+becoming editable; explicitly empty cels are supported. Same-frame refresh with
+unsaved CPU edits is refused. GPU-dirty or pending work must first be explicitly
+read back and staged; the switch does not perform readback automatically.
+
+Host mocks cover held frames, empty cels, blank refusal, insufficient budget,
+source-save failure and retry, GPU dirty gating, and a failed fence wait that
+freezes the workspace. Software Vulkan covers a synthetic multi-tile draw,
+failed preparation, save-before-switch to a sparse cel, transparent missing
+tiles, an empty cel, blank refusal and reopening the saved source. On upload
+uncertainty the wrapper returns `RendererFailed` and sets the sticky workspace
+GPU-uncertain flag; callers must inspect it and retain affected GPU resources.
+
+This is synchronous, worker-only and externally serialized. It prepares the
+entire canvas, at most 64 tiles, and its image budget excludes staging, CPU
+memory, old/retired images and driver overhead. It still requires correct queue
+ordering, publication serials/fences and resource/device lifetime; it does not
+handle live canvas invalidation, GLES interop, undo, Android lifecycle or device
+loss recovery. It is not wired to the app and is not safe for user artwork.
+
 ## Bounded blank-cel tile preparation (experimental)
 
 `publishBlankCelTiles` prepares transparent private GPU tiles for a saved,

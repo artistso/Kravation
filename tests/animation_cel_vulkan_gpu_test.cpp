@@ -465,10 +465,14 @@ static void testMultiTileStrokeSaveReopen(VkPhysicalDevice physical, VkDevice de
     constexpr VkDeviceSize budget = 64u * 1024u * 1024u;
     char temp[] = "/tmp/kravation-multistroke-XXXXXX"; assert(mkdtemp(temp));
     std::filesystem::path root(temp);
-    ProjectIndex index; index.width = width; index.height = height; index.settings = {2, 24, 1};
+    ProjectIndex index; index.width = width; index.height = height; index.settings = {4, 24, 1};
     index.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, index) == CommitResult::Committed);
     auto edit = CelEditSession::open(root);
-    assert(edit && edit->createCel(10) && edit->setExposure(1, 0, 1, 10));
+    assert(edit && edit->createCel(10) && edit->createCel(11) && edit->createCel(12));
+    assert(edit->setExposure(1, 0, 1, 10) && edit->setExposure(1, 1, 1, 11) && edit->setExposure(1, 2, 1, 12));
+    std::vector<std::uint8_t> destination(TILE_BYTE_SIZE, 0);
+    destination[5] = destination[7] = 0x38; // blue at tile (1,0), pixel (0,0)
+    assert(edit->setTile(11, 1, 0, 600, encodeTile(destination.data())));
     assert(edit->commit() == EditCommitResult::Committed); edit.reset();
     auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
     std::mutex queueMutex;
@@ -530,6 +534,9 @@ static void testMultiTileStrokeSaveReopen(VkPhysicalDevice physical, VkDevice de
     assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
     assert(recording->completeSubmission(true, 1)); recording.reset();
     assert(workspace->save() == GpuSaveResult::GpuDirty);
+    assert(switchWithWritableCelTiles(*workspace, publication, 1, 1, physical, device, family, queue, queueMutex, budget)
+        == SwitchResult::GpuDirty);
+    assert(workspace->frame() == 0);
     assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     CelPublishedStageTile tiles[] = {{{2, 0}, 503}, {{0, 0}, 501}, {{1, 0}, 502}};
     assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, family, queue, queueMutex, tiles, 2, budget)
@@ -543,7 +550,37 @@ static void testMultiTileStrokeSaveReopen(VkPhysicalDevice physical, VkDevice de
     tiles[2].blob = 504;
     assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, family, queue, queueMutex, tiles, 3, budget)
         == CelVulkanStageResult::Staged);
-    assert(workspace->save() == GpuSaveResult::Committed);
+    assert(workspace->workspaceDirty());
+    assert(switchWithWritableCelTiles(*workspace, publication, 1, 1, physical, device, family, queue, queueMutex, 0)
+        == SwitchResult::RendererFailed);
+    assert(workspace->frame() == 0 && workspace->workspaceDirty());
+    assert(switchWithWritableCelTiles(*workspace, publication, 1, 1, physical, device, family, queue, queueMutex, budget)
+        == SwitchResult::Switched);
+    assert(workspace->frame() == 1 && !workspace->workspaceDirty() && publication.collectCompleted(1));
+    {
+        auto use = publication.lockForRecording(); const auto* images = use.images();
+        assert(images && images->size() == 6 && use.info().cel == 11);
+        for (std::uint32_t y = 0; y < 2; ++y) for (std::uint32_t x = 0; x < 3; ++x) {
+            const auto* tile = images->find(x, y); assert(tile);
+            verifyImage(physical, device, queue, pool, tile->image, x == 1 && y == 0 ? destination.data() : blank.data());
+        }
+        assert(use.submitted(2));
+    }
+    assert(switchWithWritableCelTiles(*workspace, publication, 1, 2, physical, device, family, queue, queueMutex, budget)
+        == SwitchResult::Switched);
+    assert(workspace->frame() == 2 && publication.collectCompleted(2));
+    {
+        auto use = publication.lockForRecording(); const auto* images = use.images();
+        assert(images && images->size() == 6 && use.info().cel == 12);
+        for (std::uint32_t y = 0; y < 2; ++y) for (std::uint32_t x = 0; x < 3; ++x) {
+            const auto* tile = images->find(x, y); assert(tile);
+            verifyImage(physical, device, queue, pool, tile->image, blank.data());
+        }
+        assert(use.submitted(3));
+    }
+    assert(switchWithWritableCelTiles(*workspace, publication, 1, 3, physical, device, family, queue, queueMutex, budget)
+        == SwitchResult::RendererFailed);
+    assert(workspace->frame() == 2 && publication.collectCompleted(3));
     assert(publication.shutdownAfterQueueIdle()); workspace.reset();
     auto reopened = CelGpuWorkspace::open(root, 1, 0); assert(reopened);
     CelVulkanPublication restored;
