@@ -19,6 +19,7 @@
 #include "geometry/quickshape_recognizer.h"
 #include "gles/gles_stroke_renderer.h"
 #include "interop/ahb_interop.h"
+#include "interop/shared_canvas_initialization.h"
 #include "layers/layer_document.h"
 #include "layers/tile_types.h"
 #include "liquify/liquify_engine.h"
@@ -118,10 +119,13 @@ struct ArtEngineContext {
             if (!committedCanvasSurface.create(canvasW, canvasH, vulkan)) {
                 return false;
             }
-            int clearFd = vkCompositor.clearCanvas(vulkan, committedCanvasSurface, -1);
-            if (clearFd == VulkanStrokeCompositor::kInteropFailure || !glesRenderer.waitOnVulkanFenceFd(clearFd)) {
-                document.reportInteropFailure(); return false;
-            }
+            // Both new surfaces were just cleared by GLES. Vulkan must wait
+            // for those writes before acquiring/clearing the shared canvas.
+            if (!initializeSharedCanvas(VulkanStrokeCompositor::kInteropFailure,
+                    [&] { return glesRenderer.exportCommitFenceFd(); },
+                    [&](int glFd) { return vkCompositor.clearCanvas(vulkan, committedCanvasSurface, glFd); },
+                    [&](int vkFd) { return glesRenderer.waitOnVulkanFenceFd(vkFd); },
+                    [&] { document.reportInteropFailure(); })) return false;
             document.onCanvasResized(canvasW, canvasH);
             document.invalidateFlattened();
         }

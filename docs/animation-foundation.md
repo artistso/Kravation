@@ -555,6 +555,21 @@ state-machine tests cover the decision logic; Android compositor failure injecti
 and lifecycle tests have not been performed. Other rendering paths, GLES context
 loss, compositor initialization and device-wide teardown are not fully guarded.
 
+## Shared-canvas initialization handoff
+
+Creating each shared surface queues a transparent GLES clear. The live renderer
+now exports a GLES completion fence after creating both surfaces and passes it
+to the initial Vulkan canvas clear, instead of submitting that clear with no
+GLES dependency. The Vulkan result is then handed back to GLES as before; a
+reported handoff failure latches the document fault and stops initialization.
+Host tests exercise operation ordering, synchronous fallbacks and error branches.
+
+This fixes that specific missing dependency, not all initialization or teardown
+races. Fence helpers still assume a healthy current GLES context; Android EGL,
+AHardwareBuffer ownership, real device drivers, lifecycle and failure injection
+have not been verified here. The experimental independent-cel path is still not
+connected to the live canvas.
+
 ## GLES-to-Vulkan native fence import fallback
 
 The Vulkan handoff now distinguishes a successful semaphore import from a

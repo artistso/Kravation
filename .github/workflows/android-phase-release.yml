@@ -54,6 +54,7 @@ jobs:
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/native_fence_export_host_test.cpp -o /tmp/native_fence_export_host_test && /tmp/native_fence_export_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/native_fence_wait_host_test.cpp -o /tmp/native_fence_wait_host_test && /tmp/native_fence_wait_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/native_fence_import_host_test.cpp -o /tmp/native_fence_import_host_test && /tmp/native_fence_import_host_test
+          g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/shared_canvas_initialization_host_test.cpp -o /tmp/shared_canvas_initialization_host_test && /tmp/shared_canvas_initialization_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/submit_fence_state_host_test.cpp -o /tmp/submit_fence_state_host_test && /tmp/submit_fence_state_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -pthread -I app/src/main/cpp tests/gpu_completion_health_host_test.cpp -o /tmp/gpu_completion_health_host_test && /tmp/gpu_completion_health_host_test
           g++ -std=c++20 -Wall -Wextra -Werror -I app/src/main/cpp tests/stroke_commit_commands_host_test.cpp app/src/main/cpp/layers/stroke_commit_commands.cpp -o /tmp/stroke_commit_commands_host_test && /tmp/stroke_commit_commands_host_test
