@@ -638,5 +638,38 @@ int main() {
         else { assert(publication.unsafe()); assert(publication.recoverAfterQueueIdle()); }
         assert(publication.shutdownAfterQueueIdle()); clean();
     }
+    // Multi-tile preflight must reject the entire batch before descriptor writes
+    // or commands. A single publication use then covers the ordered submit.
+    {
+        CelVulkanPublication publication; std::mutex mutex;
+        const CelUploadInfo info{1, 0, 10, 512, 256, 2};
+        { CelVulkanTileSink sink(physical, device, 0, queue, mutex, 8 * TILE_BYTE_SIZE, publication);
+          assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) &&
+              sink.stage(1, 0, raw.data(), raw.size()) && sink.publish()); }
+        VkImageView source;
+        { auto use = publication.lockForRecording(); source = use.images()->find(1, 0)->view; use.discard(); }
+        const auto cmd = id<VkCommandBuffer>(300); const auto pipeline = id<VkPipeline>(301);
+        const auto layout = id<VkPipelineLayout>(302); const auto sampler = id<VkSampler>(303);
+        CelPublishedComposite::Tile tiles[] = {
+            {0, 0, id<VkDescriptorSet>(304), id<VkImageView>(305), id<VkImageView>(306)},
+            {1, 0, id<VkDescriptorSet>(307), id<VkImageView>(308), id<VkImageView>(309)},
+        };
+        auto record = [&](std::span<const CelPublishedComposite::Tile> list) {
+            return CelPublishedComposite::recordTiles(publication, info, list, device, cmd, pipeline, layout, sampler, .5f);
+        };
+        strokeCommands.clear(); assert(!record({}) && strokeCommands.empty());
+        std::array<CelPublishedComposite::Tile, kMaxVulkanCelUploadTiles + 1> tooMany{};
+        assert(!record(tooMany) && strokeCommands.empty());
+        auto second = tiles[1]; tiles[1].descriptor = tiles[0].descriptor;
+        assert(!record(tiles) && strokeCommands.empty()); tiles[1] = second;
+        tiles[1].x = 0; assert(!record(tiles) && strokeCommands.empty()); tiles[1] = second;
+        tiles[1].x = 2; assert(!record(tiles) && strokeCommands.empty()); tiles[1] = second;
+        tiles[1].clipView = tiles[0].accumView; assert(!record(tiles) && strokeCommands.empty()); tiles[1] = second;
+        tiles[0].accumView = source; assert(!record(tiles) && strokeCommands.empty()); tiles[0].accumView = id<VkImageView>(305);
+        auto composite = record(tiles); assert(composite && strokeCommands == "updcsupdcs" && recordedTarget == source);
+        assert(composite->completeSubmission(true, 1)); composite.reset();
+        assert(!publication.unsafe() && publication.collectCompleted(1));
+        assert(publication.shutdownAfterQueueIdle()); clean();
+    }
     std::cout << "animation Vulkan batch failure/lifetime tests passed\n";
 }

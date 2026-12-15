@@ -385,8 +385,9 @@ The painting renderer and offscreen cel compositor now use the same command
 recorder to copy a 256×256 composited tile into its canvas position, clipping
 at the right and bottom edges. Host tests check offsets, clipping, out-of-bounds
 rejection and very large coordinates. The software-Vulkan test composites a
-published cel into a 259×258 private canvas image and verifies a full tile, a
-3×2 edge tile and the untouched area between them, with validation enabled.
+published cel tiles into a 259×258 private canvas image and verifies a full
+tile, clipped right and 3×2 corner copies, and untouched pixels, with validation
+enabled.
 
 This only records the Vulkan copy. Callers still own canvas clearing, image
 layouts, queue-family transfers, barriers, GPU submission/fence tracking,
@@ -396,23 +397,30 @@ There is still no live cel integration or real-device lifecycle verification.
 
 ## Published-cel fallback compositing (experimental)
 
-`CelPublishedComposite` records a normal-blend tile composite from the active
-published cel image view into caller-owned scratch images. It verifies publication
-identity, tile coordinates, device and basic descriptor arguments, then reports
-the read submission through the publication's serial owner. The painting
-renderer and this experimental path use the same fallback dispatch recorder and
-shader; cel images are not handed to the painting tile pool. Unreported or
-ambiguous submissions leave publication unsafe until explicitly recovered after
-verified queue idle.
+`CelPublishedComposite` can record up to 64 normal-blend tile composites in
+one publication-guarded submission. It preflights every requested tile before
+writing descriptors or recording dispatches, rejecting missing/out-of-range or
+duplicate tiles, reused descriptor sets and obvious identical-view aliases. The
+one-tile API uses the same path. Each tile requires a separate descriptor set
+and distinct scratch/clip views; descriptors must remain unchanged and valid
+until GPU completion. Equal handles catch some aliases, but different image-view
+handles can still alias the same image or memory. The caller must prevent that.
+For 64 full RGBA16F tiles the two caller-owned scratch images per tile alone can
+require 64 MiB of image data, before alignment, other images or descriptors.
 
-Software Vulkan composites a published cel offscreen and checks every output
-pixel. Host mocks check descriptor selection, argument rejection and failed or
-unreported submissions; a separate test verifies the shared recorder's exact
-command order and push constants. This does **not** render to the Android canvas:
-the caller still owns scratch/canvas images, clears, copies, synchronization,
-serials, lifetimes and GLES interop. It must prevent image aliasing and order
-writes independently. This bridge handles normal blend only, with no masks or
-clipping. Device/lifecycle/failure testing and in-app integration remain open.
+The scope reports its ordered submission using one publication serial;
+unreported or ambiguous submissions leave publication unsafe until explicitly
+recovered after verified queue idle. The painting renderer and this experimental
+path share the fallback dispatch recorder and shader; cel images are not owned
+by the painting tile pool. Host mocks cover batch preflight, descriptor selection
+and submission failure. Software Vulkan composites distinct red and green cel
+tiles offscreen, then checks their private-canvas copies and untouched pixels.
+
+This does **not** render to the Android canvas: the caller still owns scratch and
+canvas images, clears, copies, synchronization, serials, lifetimes and GLES
+interop. It must freeze/order writes independently. This bridge handles normal
+blend only, with no masks or clipping. Device/lifecycle/failure testing and
+in-app integration remain open; it is not safe for user artwork.
 
 ## Published-cel stroke recording (experimental)
 

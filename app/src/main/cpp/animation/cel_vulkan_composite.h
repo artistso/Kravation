@@ -2,9 +2,10 @@
 #include "animation/cel_vulkan_publication.h"
 #include "layers/fallback_composite_commands.h"
 #include <memory>
+#include <span>
 
 namespace animation {
-// Experimental *one tile* normal-blend compositor bridge. Uses the same
+// Experimental bounded normal-blend compositor bridge. Uses the same
 // command recorder and shader as the production fallback layer compositor.
 // It binds the published cel view directly: no painting-layer pool ownership
 // or transfer. Expected identity must describe the active publication. Caller
@@ -24,6 +25,20 @@ namespace animation {
 // for user artwork; accidental bypass of these contracts is not detectable.
 class CelPublishedComposite final {
 public:
+    struct Tile {
+        std::uint32_t x, y;
+        VkDescriptorSet descriptor;
+        VkImageView accumView, clipView;
+    };
+    // One separate descriptor set and separate scratch/clip views per tile;
+    // they must not alias any published cel image or each other. All inputs are
+    // validated before commands are recorded. Descriptors must not be pending
+    // or modified again until execution completes. Caller owns synchronization,
+    // clears, canvas copies and descriptor/image lifetimes through completion.
+    static std::unique_ptr<CelPublishedComposite> recordTiles(CelVulkanPublication& publication,
+        const CelUploadInfo& expected, std::span<const Tile> tiles,
+        VkDevice device, VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+        VkSampler sampler, float opacity);
     static std::unique_ptr<CelPublishedComposite> record(CelVulkanPublication& publication,
         const CelUploadInfo& expected, std::uint32_t x, std::uint32_t y,
         VkDevice device, VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
@@ -38,10 +53,9 @@ public:
     bool completeSubmission(bool submittedAndOrdered, std::uint64_t serial) noexcept;
 private:
     explicit CelPublishedComposite(CelVulkanPublication& publication);
-    bool prepare(const CelUploadInfo& expected, std::uint32_t x, std::uint32_t y,
+    bool prepare(const CelUploadInfo& expected, std::span<const Tile> tiles,
         VkDevice device, VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
-        VkDescriptorSet descriptor, VkSampler sampler, VkImageView accumView, VkImageView clipView,
-        float opacity);
+        VkSampler sampler, float opacity);
     CelVulkanPublication::Use use_;
     bool recorded_ = false, finished_ = false;
 };
