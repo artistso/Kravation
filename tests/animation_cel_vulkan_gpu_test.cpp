@@ -9,6 +9,7 @@
 #include "animation/cel_vulkan_stage.h"
 #include "animation/cel_vulkan_stroke.h"
 #include "animation/cel_vulkan_blank.h"
+#include "animation/cel_vulkan_composite.h"
 #include "layers/tile_types.h"
 #include "layers/stroke_commit_commands.h"
 #include "core/vulkan_queue_sync.h"
@@ -279,6 +280,9 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     assert(batch.stage(0, 0, pixels.data(), pixels.size()) && batch.submit(queue) == VK_SUCCESS);
     assert(batch.wait(UINT64_MAX) == VK_SUCCESS && batch.take(cel));
     assert(cel.find(0, 0) && cel.find(0, 0)->view != VK_NULL_HANDLE && !cel.find(1, 0));
+    CelVulkanPublication publication;
+    const CelUploadInfo info{1, 0, 10, 256, 256, 1};
+    assert(publication.install(info, cel));
     Image accum = makeImage(physical, device), clip = makeImage(physical, device);
     auto createView = [&](VkImage image) {
         VkImageViewCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -300,9 +304,7 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     VkDescriptorSetLayoutCreateInfo li{}; li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     li.bindingCount = 4; li.pBindings = bindings;
     VkDescriptorSetLayout layout{}; assert(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout) == VK_SUCCESS);
-    struct Push { std::uint32_t blend; float opacity; std::uint32_t clipping, mask; };
-    static_assert(sizeof(Push) == 16);
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FallbackCompositePush)};
     VkPipelineLayoutCreateInfo pli{}; pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pli.setLayoutCount = 1; pli.pSetLayouts = &layout; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &range;
     VkPipelineLayout pipelineLayout{}; assert(vkCreatePipelineLayout(device, &pli, nullptr, &pipelineLayout) == VK_SUCCESS);
@@ -325,20 +327,6 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     VkDescriptorSetAllocateInfo dai{}; dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dai.descriptorPool = descriptors; dai.descriptorSetCount = 1; dai.pSetLayouts = &layout;
     VkDescriptorSet set{}; assert(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
-    VkDescriptorImageInfo infos[] = {
-        {sampler, cel.find(0, 0)->view, VK_IMAGE_LAYOUT_GENERAL},
-        {sampler, cel.find(0, 0)->view, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, accumView, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, clipView, VK_IMAGE_LAYOUT_GENERAL},
-    };
-    VkWriteDescriptorSet writes[4]{};
-    for (unsigned i = 0; i < 4; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = set;
-        writes[i].dstBinding = i; writes[i].descriptorCount = 1;
-        writes[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[i].pImageInfo = &infos[i];
-    }
-    vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
     Buffer output = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_DST_BIT, TILE_BYTE_SIZE);
     VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
@@ -361,10 +349,9 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     }
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, clearBarriers);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
-    Push push{0, 0.5f, 0, 0}; vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(cmd, 16, 16, 1);
+    auto composite = CelPublishedComposite::record(publication, info, 0, 0, device, cmd, pipeline, pipelineLayout,
+        set, sampler, accumView, clipView, 0.5f);
+    assert(composite);
     VkImageMemoryBarrier read{}; read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     read.oldLayout = read.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -381,7 +368,9 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
     VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
-    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS && vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    assert(composite->completeSubmission(true, 1)); composite.reset();
+    assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     auto* result = static_cast<const std::uint8_t*>(output.mapped);
     for (std::size_t i = 0; i < TILE_BYTE_SIZE; i += 8) {
         assert(result[i] == 0 && result[i + 1] == 0x34 && result[i + 2] == 0 && result[i + 3] == 0 &&
@@ -394,6 +383,7 @@ static void testComposite(VkPhysicalDevice physical, VkDevice device, std::uint3
     vkDestroySampler(device, sampler, nullptr); vkDestroyImageView(device, accumView, nullptr); vkDestroyImageView(device, clipView, nullptr);
     vkDestroyImage(device, accum.image, nullptr); vkFreeMemory(device, accum.memory, nullptr);
     vkDestroyImage(device, clip.image, nullptr); vkFreeMemory(device, clip.memory, nullptr);
+    assert(publication.collectCompleted(1) && publication.shutdownAfterQueueIdle());
     cel.reset(); // all consumers have completed
 }
 

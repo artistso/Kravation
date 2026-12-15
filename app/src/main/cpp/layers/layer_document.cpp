@@ -2,6 +2,7 @@
 #include "layers/flipbook_preview.h"
 #include "layers/flipbook_sequence_guard.h"
 #include "layers/stroke_commit_commands.h"
+#include "layers/fallback_composite_commands.h"
 
 #include "core/vulkan_context.h"
 #include "diag/diag_android.h"
@@ -53,14 +54,6 @@ static_assert(sizeof(GpuCompositeBlob) == 32 + kBlobLayerCap * 32, "blob size");
 struct CompositePush {
     uint32_t blobIndex;
 };
-
-struct FallbackPush {
-    uint32_t blendMode;
-    float opacity;
-    uint32_t isClippingMask;
-    uint32_t hasMask;
-};
-static_assert(sizeof(FallbackPush) == 16, "FallbackPush must match tile_composite_fallback.comp");
 
 VkShaderModule loadSpv(VkDevice device, AAssetManager* mgr, const char* path) {
     if (mgr == nullptr) return VK_NULL_HANDLE;
@@ -546,7 +539,7 @@ bool LayerDocument::createPipelines(AAssetManager* assets) {
     if (vkCreateDescriptorSetLayout(device, &fallbackSetInfo, nullptr, &fallbackLayout_) != VK_SUCCESS) {
         return false;
     }
-    VkPushConstantRange fallbackPush = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FallbackPush)};
+    VkPushConstantRange fallbackPush = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FallbackCompositePush)};
     VkPipelineLayoutCreateInfo fallbackLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
@@ -1245,16 +1238,13 @@ bool LayerDocument::recordComposite(
                 writes[3] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 3,
                              .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &clipInfo};
                 vkUpdateDescriptorSets(vk_->device, 4, writes, 0, nullptr);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fallbackPipe_);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fallbackPipeLayout_, 0, 1, &set, 0, nullptr);
-                FallbackPush push{
+                FallbackCompositePush push{
                     static_cast<uint32_t>(flipbookLayer_ == 0 ? layer.blendMode : BlendMode::Normal),
                     flipbookLayerOpacity(flipbookLayer_, layer.layerId, layer.opacity, onionId),
                     flipbookLayer_ == 0 && layer.clippingMask ? 1u : 0u,
                     hasMask,
                 };
-                vkCmdPushConstants(cmd, fallbackPipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-                vkCmdDispatch(cmd, 16, 16, 1);
+                recordFallbackComposite(cmd, fallbackPipe_, fallbackPipeLayout_, set, push);
                 ++dispatched;
                 memoryBarrier(cmd, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,

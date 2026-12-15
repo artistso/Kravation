@@ -5,6 +5,7 @@
 #include "animation/cel_vulkan_stage.h"
 #include "animation/cel_vulkan_stroke.h"
 #include "animation/cel_vulkan_blank.h"
+#include "animation/cel_vulkan_composite.h"
 #include "layers/tile_types.h"
 #include <cassert>
 #include <algorithm>
@@ -37,13 +38,20 @@ static bool checkBlankUpload = false;
 static int blankCopies = 0;
 static std::string strokeCommands;
 static VkImageView recordedTarget = VK_NULL_HANDLE;
+static FallbackCompositePush recordedComposite{};
 static std::unordered_map<VkDeviceMemory, std::vector<std::uint8_t>> allocations;
 static bool fail() { return ++calls == failAt; }
 extern "C" {
 VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice, uint32_t count, const VkWriteDescriptorSet* writes,
     uint32_t copies, const VkCopyDescriptorSet*) {
-    assert(count == 2 && copies == 0 && writes[0].dstBinding == 0 && writes[1].dstBinding == 1);
-    assert(writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && writes[1].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    assert((count == 2 || count == 4) && copies == 0 && writes[0].dstBinding == 0 && writes[1].dstBinding == 1);
+    if (count == 2) {
+        assert(writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && writes[1].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    } else {
+        assert(writes[0].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+               writes[2].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && writes[3].dstBinding == 3 &&
+               writes[0].pImageInfo->imageView == writes[1].pImageInfo->imageView);
+    }
     recordedTarget = writes[0].pImageInfo->imageView;
     assert(imageViews.count(recordedTarget)); strokeCommands += 'u';
 }
@@ -51,9 +59,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoin
 VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout,
     uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) { strokeCommands += 'd'; }
 VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags,
-    uint32_t, uint32_t size, const void*) { assert(size == sizeof(StrokeCommitPush)); strokeCommands += 'c'; }
+    uint32_t, uint32_t size, const void* data) {
+    assert(size == sizeof(StrokeCommitPush) || size == sizeof(FallbackCompositePush));
+    if (size == sizeof(FallbackCompositePush)) std::memcpy(&recordedComposite, data, size);
+    strokeCommands += 'c';
+}
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(VkCommandBuffer, uint32_t x, uint32_t y, uint32_t z) {
-    assert(x == 32 && y == 32 && z == 1); strokeCommands += 's';
+    assert(((x == 32 && y == 32) || (x == 16 && y == 16)) && z == 1); strokeCommands += 's';
 }
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* p) {
     *p = {}; p->optimalTilingFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
@@ -591,6 +603,40 @@ int main() {
         assert(publication.shutdownAfterQueueIdle()); workspace.reset();
         std::filesystem::remove_all(root);
         clean();
+    }
+    // Composite recording borrows the published image, never a painting pool
+    // handle, and requires a reported serial for its GPU use.
+    for (int failure = 0; failure < 4; ++failure) {
+        CelVulkanPublication publication; std::mutex mutex;
+        const CelUploadInfo info{1, 0, 10, 256, 256, 1};
+        { CelVulkanTileSink sink(physical, device, 0, queue, mutex, 8 * TILE_BYTE_SIZE, publication);
+          assert(sink.begin(info) && sink.stage(0, 0, raw.data(), raw.size()) && sink.publish()); }
+        VkImageView actual;
+        { auto use = publication.lockForRecording(); actual = use.images()->find(0, 0)->view; use.discard(); }
+        const auto cmd = id<VkCommandBuffer>(200); const auto pipeline = id<VkPipeline>(201);
+        const auto layout = id<VkPipelineLayout>(202); const auto desc = id<VkDescriptorSet>(203);
+        const auto sampler = id<VkSampler>(204); const auto accum = id<VkImageView>(205);
+        const auto clip = id<VkImageView>(206);
+        auto record = [&](const CelUploadInfo& identity, std::uint32_t x, float opacity, VkImageView out) {
+            return CelPublishedComposite::record(publication, identity, x, 0, device, cmd, pipeline,
+                layout, desc, sampler, out, clip, opacity);
+        };
+        strokeCommands.clear(); auto wrong = info; wrong.cel = 11;
+        assert(!record(wrong, 0, .5f, accum) && strokeCommands.empty());
+        assert(!record(info, 1, .5f, accum) && strokeCommands.empty());
+        assert(!record(info, 0, std::numeric_limits<float>::quiet_NaN(), accum) && strokeCommands.empty());
+        assert(!record(info, 0, .5f, clip) && strokeCommands.empty());
+        auto composite = record(info, 0, .5f, accum);
+        assert(composite && strokeCommands == "updcs" && recordedTarget == actual);
+        assert(recordedComposite.blendMode == 0 && recordedComposite.opacity == .5f &&
+               recordedComposite.isClippingMask == 0 && recordedComposite.hasMask == 0);
+        if (failure == 0) assert(composite->completeSubmission(true, 1));
+        if (failure == 1) assert(!composite->completeSubmission(false, 0));
+        if (failure == 3) assert(!composite->completeSubmission(true, 0));
+        composite.reset(); // failure == 2 deliberately leaves use unresolved
+        if (failure == 0) assert(!publication.unsafe() && publication.collectCompleted(1));
+        else { assert(publication.unsafe()); assert(publication.recoverAfterQueueIdle()); }
+        assert(publication.shutdownAfterQueueIdle()); clean();
     }
     std::cout << "animation Vulkan batch failure/lifetime tests passed\n";
 }

@@ -379,6 +379,26 @@ GPU tiles, has no undo or dynamic sparse growth, and has not been tested for
 Android lifecycle, process death or real-device GPU failures. Independent cels
 remain disconnected from the live canvas and should not be used for real artwork.
 
+## Published-cel fallback compositing (experimental)
+
+`CelPublishedComposite` records a normal-blend tile composite from the active
+published cel image view into caller-owned scratch images. It verifies publication
+identity, tile coordinates, device and basic descriptor arguments, then reports
+the read submission through the publication's serial owner. The painting
+renderer and this experimental path use the same fallback dispatch recorder and
+shader; cel images are not handed to the painting tile pool. Unreported or
+ambiguous submissions leave publication unsafe until explicitly recovered after
+verified queue idle.
+
+Software Vulkan composites a published cel offscreen and checks every output
+pixel. Host mocks check descriptor selection, argument rejection and failed or
+unreported submissions; a separate test verifies the shared recorder's exact
+command order and push constants. This does **not** render to the Android canvas:
+the caller still owns scratch/canvas images, clears, copies, synchronization,
+serials, lifetimes and GLES interop. It must prevent image aliasing and order
+writes independently. This bridge handles normal blend only, with no masks or
+clipping. Device/lifecycle/failure testing and in-app integration remain open.
+
 ## Published-cel stroke recording (experimental)
 
 `CelPublishedStroke` records the production stroke shader against existing
