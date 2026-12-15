@@ -6,7 +6,7 @@
 
 **A work-in-progress drawing studio for Android tablets**, built around stylus input, sparse-tile painting and a honeycomb-inspired Hive interface. Kravation is under active development; features and file formats may change.
 
-[Download a development build](https://github.com/artistso/Kravation/releases) · [Animation architecture](docs/animation-foundation.md) · [Build from source](#build-from-source)
+[Download an APK](https://github.com/artistso/Kravation/releases) · [Build updates](https://github.com/artistso/Kravation/actions) · [Share feedback](https://github.com/artistso/Kravation/issues) · [Animation architecture](docs/animation-foundation.md) · [Build from source](#build-from-source)
 
 > **Back up your artwork.** Development builds are not production releases. Export important projects as `.artdoc` and keep copies outside the app. Uninstalling Kravation can delete its local projects, and an APK signed with a different key may require uninstalling the previous build.
 
@@ -31,9 +31,11 @@ See [Animation foundation and integration boundary](docs/animation-foundation.md
 
 ## Install a development build
 
-1. Open [Releases](https://github.com/artistso/Kravation/releases) and choose a recent **pre-release**.
-2. Download the `arm64-v8a` debug APK from its Assets and install it on your Android device.
+1. Follow the project's official [Releases page](https://github.com/artistso/Kravation/releases) for announcements, release notes and downloadable APKs. Choose a recent **pre-release**.
+2. Expand **Assets**, download the debug `.apk` and install it on a compatible Android device. For example, see [v0.10.19-stroke-fault](https://github.com/artistso/Kravation/releases/tag/v0.10.19-stroke-fault); check the Releases page for newer builds.
 3. If updating fails due to a different signing key, **back up projects before removing the existing app**. Uninstalling can remove local project data.
+
+You can also check [GitHub Actions](https://github.com/artistso/Kravation/actions) for the latest build and test status. Open a successful **Android Phase Build & Release APK** run and look under **Artifacts** for `Kravation-debug-apk`, when available. Workflow artifacts may expire and downloading them may require signing in to GitHub. They are development snapshots, which may come from different branches or pull requests—not necessarily official releases or the newest release APK. Check the run's commit, branch and results before testing; use the Releases page for officially published builds.
 
 The current build targets **Android 10 / API 29 or later**, ARM64, Vulkan 1.1 and OpenGL ES 3.2. Hardware support and performance vary. Debug APKs are for development and testing, not production-signed distribution.
 
@@ -63,6 +65,12 @@ The Android UI uses Kotlin, Jetpack Compose and AndroidX low-latency graphics. N
 
 ## Project status and contributions
 
-Kravation is evolving, and compatibility, stability and performance are not yet guaranteed. Issues and focused contributions are welcome; please describe the device, Android version, steps to reproduce and expected behavior when reporting a problem. Developer conventions are documented in [AGENTS.md](AGENTS.md).
+Kravation is evolving, and compatibility, stability and performance are not yet guaranteed. **Artists, testers and developers are welcome to help shape the project.**
+
+- [Open an issue](https://github.com/artistso/Kravation/issues) to share ideas, ask questions or report a problem; comment on an existing issue if your feedback is related.
+- Try an official pre-release and share your experience. For bugs, include the build version, device model, Android version, steps to reproduce, and what you expected versus what happened. Please remove private information before sharing diagnostics or artwork.
+- Review the code, suggest improvements or submit a focused pull request. Developer conventions are documented in [AGENTS.md](AGENTS.md). Contributions and feedback are appreciated, including testing on different Android devices.
+
+For updates, follow the [Releases](https://github.com/artistso/Kravation/releases) and [Actions](https://github.com/artistso/Kravation/actions) pages.
 
 No license file is currently included in this repository. Contact the project owner before redistributing or reusing the code.
