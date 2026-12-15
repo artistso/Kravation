@@ -36,6 +36,10 @@ bool CelPublishedStroke::prepare(VkDevice device, VkCommandBuffer cmd, VkPipelin
         info.width != workspace_.width() || info.height != workspace_.height()) return reject();
     const auto* images = use_.images();
     if (!images || !images->belongsToDevice(device)) return reject();
+    // Sampling a published target as the stroke source while writing tiles is
+    // invalid. Different views of the same image still require caller checks.
+    for (std::size_t i = 0; i < images->size(); ++i)
+        if (images->tiles()[i].view == strokeView) return reject();
     std::array<CelDirtyCoord, CelGpuWorkspace::kMaxDirtyTiles> coords{};
     std::array<VkImageView, CelGpuWorkspace::kMaxDirtyTiles> views{};
     for (std::size_t i = 0; i < count; ++i) {

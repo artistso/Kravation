@@ -585,6 +585,9 @@ int main() {
         assert(!record({}, duplicate, 2) && strokeCommands.empty() && !workspace->gpuDirty());
         CelStrokeStyle invalid; invalid.opacity = std::numeric_limits<float>::quiet_NaN();
         assert(!record(invalid, &tile, 1) && strokeCommands.empty() && !workspace->gpuDirty());
+        assert(!CelPublishedStroke::record(*workspace, publication, device, cmd, pipeline, layout,
+            actualView, sampler, VK_IMAGE_LAYOUT_GENERAL, {}, &tile, 1));
+        assert(strokeCommands.empty() && !workspace->gpuDirty() && !publication.unsafe());
         auto recording = record({}, &tile, 1);
         assert(recording && strokeCommands == "updcs" && recordedTarget == actualView);
         assert(workspace->save() == GpuSaveResult::WritePending);

@@ -19,7 +19,8 @@ struct CelStrokeStyle { bool alphaLock = false; float opacity = 1.f; bool eraser
 // The caller must serialize workspace access, register ALL writes (including
 // extra commands) through the same gate, and provide valid command buffer,
 // pipeline, descriptor layouts/sets, sampler and stroke image on the same
-// device. Sets must not be in flight and remain alive until GPU completion.
+// device. Stroke input must not alias any published image, even via a different
+// view. Sets must not be in flight and remain alive until GPU completion.
 // Caller handles image layouts, barriers, GLES fences, queue synchronization,
 // serial assignment and device/surface lifetimes. Must discard/reset command
 // buffer on failed begin; no GPU commands may be submitted without this scope.

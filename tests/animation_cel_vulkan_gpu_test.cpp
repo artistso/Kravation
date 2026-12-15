@@ -62,7 +62,7 @@ static Image makeImage(VkPhysicalDevice physical, VkDevice device, std::uint32_t
     info.imageType = VK_IMAGE_TYPE_2D; info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
     info.extent = {width, height, 1}; info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE; info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     assert(vkCreateImage(device, &info, nullptr, &image.image) == VK_SUCCESS);
     VkMemoryRequirements req{}; vkGetImageMemoryRequirements(device, image.image, &req);
@@ -455,6 +455,115 @@ static void testSharedQueue(VkDevice device, VkQueue queue) {
     assert(sync.waitDeviceIdle(device) == VK_SUCCESS);
 }
 
+// Offscreen multi-tile save/reopen: synthetic full-canvas stroke crosses the
+// 256-pixel boundary and reaches the one-pixel-wide right-edge tile. No GLES,
+// stylus input, Android lifecycle, or real project is involved.
+static void testMultiTileStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
+    VkQueue queue, VkCommandPool pool, VkPipeline pipeline, VkPipelineLayout pipelineLayout,
+    VkSampler sampler, const VkDescriptorSet (&sets)[3]) {
+    constexpr std::uint32_t width = 513, height = 257;
+    constexpr VkDeviceSize budget = 64u * 1024u * 1024u;
+    char temp[] = "/tmp/kravation-multistroke-XXXXXX"; assert(mkdtemp(temp));
+    std::filesystem::path root(temp);
+    ProjectIndex index; index.width = width; index.height = height; index.settings = {2, 24, 1};
+    index.tracks = {{1, "Ink", {}}}; assert(commitCelProject(root, index) == CommitResult::Committed);
+    auto edit = CelEditSession::open(root);
+    assert(edit && edit->createCel(10) && edit->setExposure(1, 0, 1, 10));
+    assert(edit->commit() == EditCommitResult::Committed); edit.reset();
+    auto workspace = CelGpuWorkspace::open(root, 1, 0); assert(workspace);
+    std::mutex queueMutex;
+    CelVulkanPublication publication;
+    assert(publishBlankCelTiles(*workspace, publication, physical, device, family, queue, queueMutex, budget)
+        == CelBlankResult::Published);
+
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 8u, 0);
+    std::vector<std::uint8_t> expected[3];
+    for (auto& tile : expected) tile.resize(TILE_BYTE_SIZE);
+    std::vector<std::uint8_t> blank(TILE_BYTE_SIZE, 0);
+    for (std::uint32_t y = 3; y < 10; ++y) {
+        for (std::uint32_t x = 250; x <= 262; ++x) {
+            const auto src = (static_cast<std::size_t>(y) * width + x) * 8;
+            const auto dest = (static_cast<std::size_t>(y) * TILE_SIZE + (x % TILE_SIZE)) * 8;
+            pixels[src + 1] = pixels[src + 7] = 0x38;
+            expected[x / TILE_SIZE][dest + 1] = expected[x / TILE_SIZE][dest + 7] = 0x38;
+        }
+        const auto src = (static_cast<std::size_t>(y) * width + 512) * 8;
+        const auto dest = static_cast<std::size_t>(y) * TILE_SIZE * 8;
+        pixels[src + 3] = pixels[src + 7] = 0x38;
+        expected[2][dest + 3] = expected[2][dest + 7] = 0x38;
+    }
+    Image stroke = makeImage(physical, device, width, height);
+    VkImageViewCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = stroke.image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView strokeView{}; assert(vkCreateImageView(device, &vi, nullptr, &strokeView) == VK_SUCCESS);
+    Buffer upload = makeHostBuffer(physical, device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels.size());
+    std::memcpy(upload.mapped, pixels.data(), pixels.size());
+    VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+    VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin{}; begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; assert(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    VkImageMemoryBarrier barrier{}; barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = stroke.image; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {width, height, 1};
+    vkCmdCopyBufferToImage(cmd, upload.buffer, stroke.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &barrier);
+    CelStrokeTile targets[] = {{{0, 0}, sets[0]}, {{1, 0}, sets[1]}, {{2, 0}, sets[2]}};
+    auto recording = CelPublishedStroke::record(*workspace, publication, device, cmd, pipeline, pipelineLayout,
+        strokeView, sampler, VK_IMAGE_LAYOUT_GENERAL, {}, targets, 3);
+    assert(recording && workspace->save() == GpuSaveResult::WritePending);
+    assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence{}; assert(vkCreateFence(device, &fi, nullptr, &fence) == VK_SUCCESS);
+    VkSubmitInfo submit{}; submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
+    assert(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    assert(recording->completeSubmission(true, 1)); recording.reset();
+    assert(workspace->save() == GpuSaveResult::GpuDirty);
+    assert(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    CelPublishedStageTile tiles[] = {{{2, 0}, 503}, {{0, 0}, 501}, {{1, 0}, 502}};
+    assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, family, queue, queueMutex, tiles, 2, budget)
+        == CelVulkanStageResult::InvalidSources);
+    assert(workspace->save() == GpuSaveResult::GpuDirty && !workspace->readbackPending());
+    // A collision in one tile must not allow any part of the batch to save.
+    assert(putCelBlob(root, 502, encodeTile(blank.data())));
+    assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, family, queue, queueMutex, tiles, 3, budget)
+        == CelVulkanStageResult::StagingFailure);
+    assert(workspace->save() == GpuSaveResult::GpuDirty && !workspace->readbackPending());
+    tiles[2].blob = 504;
+    assert(stagePublishedCelDirtyTiles(*workspace, publication, physical, device, family, queue, queueMutex, tiles, 3, budget)
+        == CelVulkanStageResult::Staged);
+    assert(workspace->save() == GpuSaveResult::Committed);
+    assert(publication.shutdownAfterQueueIdle()); workspace.reset();
+    auto reopened = CelGpuWorkspace::open(root, 1, 0); assert(reopened);
+    CelVulkanPublication restored;
+    assert(publishSavedCelTiles(*reopened, restored, physical, device, family, queue, queueMutex, budget)
+        == CelBlankResult::Published);
+    {
+        auto use = restored.lockForRecording(); const auto* images = use.images(); assert(images && images->size() == 6);
+        for (std::uint32_t y = 0; y < 2; ++y) for (std::uint32_t x = 0; x < 3; ++x) {
+            const auto* tile = images->find(x, y); assert(tile);
+            verifyImage(physical, device, queue, pool, tile->image, y == 0 ? expected[x].data() : blank.data());
+        }
+        assert(use.submitted(1)); // each readback above has waited for completion
+    }
+    assert(restored.shutdownAfterQueueIdle()); reopened.reset();
+    vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
+    vkUnmapMemory(device, upload.memory); vkDestroyBuffer(device, upload.buffer, nullptr); vkFreeMemory(device, upload.memory, nullptr);
+    vkDestroyImageView(device, strokeView, nullptr); vkDestroyImage(device, stroke.image, nullptr); vkFreeMemory(device, stroke.memory, nullptr);
+    std::filesystem::remove_all(root);
+}
+
 // Offscreen vertical slice using the production stroke-commit shader. The stroke
 // image is synthesized here; GLES front-buffer and real input are not involved.
 static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std::uint32_t family,
@@ -509,13 +618,15 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     pi.stage.module = module; pi.stage.pName = "main"; pi.layout = pipelineLayout;
     VkPipeline pipeline{}; assert(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline) == VK_SUCCESS);
     vkDestroyShaderModule(device, module, nullptr);
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3}};
     VkDescriptorPoolCreateInfo dpi{}; dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpi.maxSets = 1; dpi.poolSizeCount = 2; dpi.pPoolSizes = sizes;
+    dpi.maxSets = 3; dpi.poolSizeCount = 2; dpi.pPoolSizes = sizes;
     VkDescriptorPool descriptors{}; assert(vkCreateDescriptorPool(device, &dpi, nullptr, &descriptors) == VK_SUCCESS);
     VkDescriptorSetAllocateInfo dai{}; dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dai.descriptorPool = descriptors; dai.descriptorSetCount = 1; dai.pSetLayouts = &layout;
-    VkDescriptorSet set{}; assert(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
+    VkDescriptorSetLayout layouts[] = {layout, layout, layout};
+    dai.descriptorPool = descriptors; dai.descriptorSetCount = 3; dai.pSetLayouts = layouts;
+    VkDescriptorSet sets[3]{}; assert(vkAllocateDescriptorSets(device, &dai, sets) == VK_SUCCESS);
+    VkDescriptorSet set = sets[0];
     VkCommandBufferAllocateInfo cai{}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     VkCommandBuffer cmd{}; assert(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
@@ -615,6 +726,7 @@ static void testStrokeSaveReopen(VkPhysicalDevice physical, VkDevice device, std
     assert(publisher.info.cel == 10 && publisher.visible.size() == 1);
     verifyImage(physical, device, queue, pool, publisher.visible.tiles()[0].image, expected.data());
     publisher.visible.reset(); reopened.reset();
+    testMultiTileStrokeSaveReopen(physical, device, family, queue, pool, pipeline, pipelineLayout, sampler, sets);
     vkDestroyFence(device, fence2, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd2);
     vkDestroyFence(device, fence, nullptr); vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkDestroyDescriptorPool(device, descriptors, nullptr); vkDestroyPipeline(device, pipeline, nullptr);

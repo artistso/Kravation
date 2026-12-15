@@ -433,9 +433,14 @@ the recording scope holds its publication lock. A failed, invalid or unreported
 submission freezes the workspace and leaves publication unsafe. The caller must
 back serial completion with real fences, and discard any failed command buffer.
 
-Software Vulkan now exercises this guarded path through an offscreen synthetic
-stroke, readback, save and reopen. Host mocks cover rejection without commands,
-descriptor selection, failed submission, invalid serial and an abandoned scope.
+Software Vulkan exercises this guarded path through offscreen synthetic strokes,
+readback, save and reopen. A 513×257 case draws across a tile boundary and
+paints a one-pixel right edge, touching three published tiles, rejects incomplete readback
+and a blob-ID collision, then stages all three, saves, reopens, and checks every
+pixel in all six tiles (including untouched tiles). Host mocks cover rejection
+without commands, descriptor selection, failed submission, invalid serial and an
+abandoned scope. Obvious equality between the stroke view and a published view
+is rejected before recording; different views can still alias the same image.
 This is still not in the Android renderer: the caller must serialize every
 workspace access, own all descriptors, manage image barriers, queue and GLES
 fences, device/resource lifetimes, and register every write. It cannot allocate
